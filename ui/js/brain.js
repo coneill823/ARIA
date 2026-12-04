@@ -109,6 +109,13 @@ function build(d, first) {
   byId = new Map(nodes.map(n => [n.id, n]));
   links = d.links.map(([a, b, rel, conf]) => ({ a: nodes[a], b: nodes[b], rel, soft: conf !== 'E', on: true }));
   for (const l of links) { l.a.near.push(l); l.b.near.push(l); }
+  // On the map a project's paper goes by what it is — "research", not
+  // "meal-planner-research": it sits beside its hub, and its whole name is
+  // in the tooltip and the panel.
+  const hubs = new Set(nodes.filter(n => n.type === 'project' && n.slug).map(n => n.slug));
+  for (const n of nodes)
+    n.said = n.type === 'document' && hubs.has(n.slug) && n.label.length > n.slug.length + 1
+      && n.label.toLowerCase().startsWith(n.slug + '-') ? n.label.slice(n.slug.length + 1) : name(n);
   // The landmarks: the most connected notes and the note each group is
   // named after. Their names are written however far out the map is
   // zoomed, so there is always something to go by.
@@ -440,15 +447,35 @@ function names(seen) {
     list.push([first ? 2 : seen ? 1 : 0, n]);
   }
   list.sort((p, q) => q[0] - p[0] || q[1].mark - p[1].mark || q[1].deg - p[1].deg || (p[1].id < q[1].id ? -1 : 1));
+  // A name stands beside its note: to the right, or to the left when the
+  // right would run across another name or another note. With no room on
+  // either side it is left out (the pointer and the panel still say it) —
+  // unless the note is a landmark or one of those picked out, which are
+  // named wherever no other name stands.
+  const discs = [];
+  for (const n of shown) {
+    if (seen && !seen.has(n)) continue;         // (the dimmed ones are background)
+    const x = n.x * view.k + view.x, y = n.y * view.k + view.y, r = rad(n) * view.k + 2;
+    if (x > -r && x < W + r && y > -r && y < H + r) discs.push([x - r, y - r, x + r, y + r, n]);
+  }
+  const over = (p, q) => p[0] < q[2] && p[2] > q[0] && p[1] < q[3] && p[3] > q[1];
   const taken = [];
   for (const [rank, n] of list) {
     if (taken.length >= 160) break;
-    const text = clip(name(n), 36), w = ctx.measureText(text).width;
-    const x = n.x * view.k + view.x + rad(n) * view.k + (n.type === 'project' ? 9 : 6);
+    const text = clip(n.said, 36), w = ctx.measureText(text).width;
+    const cx = n.x * view.k + view.x, off = rad(n) * view.k + (n.type === 'project' ? 9 : 6);
     const y = n.y * view.k + view.y;
-    if (x > W || x + w < 0 || y < -8 || y > H + 8) continue;
-    const box = [x - 3, y - 8, x + w + 3, y + 8];
-    if (rank < 2 && taken.some(t => box[0] < t[2] && box[2] > t[0] && box[1] < t[3] && box[3] > t[1])) continue;
+    if (cx - off - w > W || cx + off + w < 0 || y < -8 || y > H + 8) continue;
+    const right = [cx + off - 3, y - 8, cx + off + w + 3, y + 8];
+    let box = right;
+    if (rank < 2) {
+      const sides = [right, [cx - off - w - 3, y - 8, cx - off + 3, y + 8]]
+        .filter(b => !taken.some(t => over(b, t)));
+      box = sides.find(b => b[0] >= 0 && b[2] <= W && !discs.some(d => d[4] !== n && over(b, d)))
+        || (n.mark || rank ? sides[0] : null);
+      if (!box) continue;
+    }
+    const x = box[0] + 3;
     taken.push(box);
     ctx.lineWidth = 3.5;
     ctx.strokeStyle = INK.surface;              // a halo: readable across lines

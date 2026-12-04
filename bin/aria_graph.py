@@ -1156,7 +1156,7 @@ def view(graph, limit=1500):
     return {
         "nodes": [{"id": n["id"], "label": n["label"], "kind": n["kind"],
                    "c": n.get("community", 0), "d": n["degree"],
-                   "type": n.get("type", ""),
+                   "type": n.get("type", ""), "slug": n.get("slug", ""),
                    "file": n.get("source_file", "")} for n in nodes],
         "links": [[index[l["source"]], index[l["target"]],
                    l["relation"], l["confidence"][:1]]
