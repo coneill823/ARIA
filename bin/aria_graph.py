@@ -60,6 +60,9 @@ SCORES = {"EXTRACTED": 1.0, "INFERRED": 0.55, "AMBIGUOUS": 0.2}
 GRAPHIFY_PLACES = ("graphify-out/graph.json", "ARIA/graphify-out/graph.json")
 # what aria_brain files a note under, and what that makes the note
 HER_TAGS = ("project", "research", "journal", "note")
+# the folders she files loose notes in (aria_brain.py); any other folder of
+# hers is a project's, named after its slug
+HER_FOLDERS = {"notes": "note", "research": "research", "journal": "journal"}
 # how far one step along a connection is, for the shortest way between two
 # notes: a written link is the nearest thing, a shared tag the loosest
 STEP = {"references": 1.0, "mentions": 1.25, "semantically_similar_to": 1.6,
@@ -268,12 +271,23 @@ def _read_note(vault, rel, entry):
             _listed(props.get("tags")) + _listed(props.get("tag"))]
     slug = str(props.get("aria-slug") or "").strip().lower()
     kind_of = ""
+    parts = Path(rel).parts
+    folder = parts[1].lower() if len(parts) > 2 \
+        and parts[0] == ROOT_FOLDER else ""
     if "aria" in tags:
         # one of her own: what she filed it under is its type
         kind_of = next((t for t in HER_TAGS if t in tags),
                        "document" if slug else "note")
         tags = [t for t in tags if t != "aria" and t not in HER_TAGS
                 and t != slug]
+    elif folder in HER_FOLDERS:
+        kind_of = HER_FOLDERS[folder]       # hers by where it is filed
+    elif folder:
+        # A paper of one of her projects, mirrored as the pipeline wrote
+        # it: its own properties (slug:, type:), no tag of hers —
+        # ARIA/<slug>/<slug>-research.md and the like.
+        slug = slug or str(props.get("slug") or "").strip().lower() or folder
+        kind_of = "document"
     tags += [m.group(1) for m in _TAG.finditer(
         re.sub(r"^#{1,6}\s.*$", "", plain, flags=re.M))]
     seen, clean = set(), []
