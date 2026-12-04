@@ -9,16 +9,17 @@ import { talk, submit, newChat, openChat, deleteChat, toggleVoice,
 import * as chat from './js/chat.js';
 import * as projects from './js/projects.js';
 import * as board from './js/board.js';
+import * as brain from './js/brain.js';
 import * as settings from './js/settings.js';
 
 // (The orb is no longer a page of its own: it lives behind the chat. The
 // agents are no longer one either: who works on a project is that
 // project's Team tab.)
-const VIEWS = { chat, projects, board, settings };
+const VIEWS = { chat, projects, board, brain, settings };
 const PATHS = { chat: '/', projects: '/projects', board: '/board',
-                settings: '/settings' };
+                brain: '/brain', settings: '/settings' };
 const TITLES = { chat: 'A.R.I.A.', projects: 'A.R.I.A. — Projects',
-                 board: 'A.R.I.A. — Pipeline',
+                 board: 'A.R.I.A. — Pipeline', brain: 'A.R.I.A. — Brain',
                  settings: 'A.R.I.A. — Settings' };
 // pages that are gone: an old link or bookmark lands where their content went
 const MOVED = { '/agents': { view: 'projects', tab: 'team' } };
@@ -104,13 +105,13 @@ function parse(loc = location) {
     : Object.keys(PATHS).find(v => PATHS[v] === loc.pathname) || 'chat';
   const q = new URLSearchParams(loc.search);
   return { view, slug: q.get('p') || '', tab: q.get('tab') || (moved || {}).tab || '',
-           file: q.get('f') || '' };
+           file: q.get('f') || '', note: q.get('n') || '', to: q.get('to') || '' };
 }
 
 // `quiet`: only the address changes (a view that has already drawn the
 // new state itself, e.g. picking a file, keeps the URL shareable without
 // reloading everything).
-export function go({ view, slug = '', tab = '', file = '' },
+export function go({ view, slug = '', tab = '', file = '', note = '', to = '' },
                    { replace = false, quiet = false } = {}) {
   if (!VIEWS[view]) view = 'chat';        // also "open the orb": she is there
   const q = new URLSearchParams();
@@ -118,14 +119,17 @@ export function go({ view, slug = '', tab = '', file = '' },
     if (slug) q.set('p', slug);
     if (tab) q.set('tab', tab);
     if (file && tab === 'files') q.set('f', file);
+  } else if (view === 'brain' && note) {  // a note on the map, and a way from it
+    q.set('n', note);
+    if (to) q.set('to', to);
   }
   const url = PATHS[view] + (q.toString() ? '?' + q : '');
   if (url !== location.pathname + location.search)
     history[replace ? 'replaceState' : 'pushState'](null, '', url);
-  if (!quiet) show({ view, slug, tab, file });
+  if (!quiet) show({ view, slug, tab, file, note, to });
 }
 
-function show({ view, slug, tab, file }) {
+function show({ view, slug, tab, file, note, to }) {
   if (current && current !== view) VIEWS[current].hide?.();
   for (const v of Object.keys(VIEWS))
     $('#view-' + v).hidden = v !== view;
@@ -134,7 +138,7 @@ function show({ view, slug, tab, file }) {
   $('#dock').hidden = view === 'chat';
   document.title = TITLES[view];
   current = view;
-  VIEWS[view].show({ slug, tab, file });
+  VIEWS[view].show({ slug, tab, file, note, to });
 }
 
 addEventListener('popstate', () => show(parse()));
@@ -143,7 +147,7 @@ document.addEventListener('click', e => {
   if (!a || e.metaKey || e.ctrlKey || e.shiftKey) return;
   e.preventDefault();
   go({ view: a.dataset.view, slug: a.dataset.slug || '', tab: a.dataset.tab || '',
-       file: a.dataset.file || '' });
+       file: a.dataset.file || '', note: a.dataset.note || '', to: a.dataset.to || '' });
 });
 bus.on('nav', target => go(target));
 

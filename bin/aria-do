@@ -55,6 +55,13 @@ itself and hands everything below to this script:
   search "query"                 web search
   fetch <url>                    read a web page as text
   brain "text"                   write a note into the Obsidian vault
+  graph                          the map of the Obsidian brain: how many
+                                 notes, the most connected, the groups
+  graph path "A" "B"             the nearest way between two notes
+  graph explain "X"              one note and everything it touches
+  graph about "topic"            the notes that bear on a subject
+  graph export [json|canvas]     write the map into <vault>/ARIA/: as JSON
+                                 in graphify's form, or an Obsidian canvas
   github status|init|publish|push <slug> [--public] [--force]
   trigger <webhook> [message]    fire an allowlisted webhook
   settings                       your own settings (config.local.yml)
@@ -716,6 +723,98 @@ def cmd_fetch(args):
 def cmd_brain(args):
     need(args, 1, 'brain "text to remember"')
     print(f"written -> {eng.brain_note(' '.join(args), source='cli')}")
+
+
+def cmd_graph(args):
+    g = eng.aria_graph
+    what = args[0].lower() if args else "summary"
+    graph, about = eng.brain_map()
+    if about["note"]:
+        print(about["note"], file=sys.stderr)
+
+    def node(said):
+        found = g.find(graph, said)
+        if not found:
+            raise ValueError(f"no note called “{said}” on the map")
+        return found
+
+    if what in ("summary", "status"):
+        s = g.summary(graph)
+        print(eng.brain_answer({"action": "brain-summary"})["say"])
+        print(f"\nvault   {about['vault']}"
+              f"\nmaps    " + ("the whole vault" if about["scope"] == "vault"
+                               else "her own folder, ARIA/")
+              + "   (aria settings set brain_scope aria|vault)"
+              f"\nsource  " + ("graphify's graph, " + about["graphify"]["path"]
+                               if about["source"] == "graphify"
+                               else "her own reading of the notes"))
+        if about["graphify"] and about["source"] != "graphify":
+            print("        graphify's graph is there too: aria settings set "
+                  "brain_source graphify")
+        for title, rows in (
+                ("most connected", [f"{h['degree']:>4}  {h['label']}"
+                                    for h in s["hubs"]]),
+                ("groups", [f"{c['size']:>4}  {c['name']}: " + ", ".join(
+                    t["label"] for t in c["top"]) for c in s["communities"]]),
+                ("between groups", [
+                    f"      {b['source']['label']}  —{b['says']}→  "
+                    f"{b['target']['label']}" for b in s["bridges"]]),
+                ("no link to or from", [f"      {o['label']}"
+                                        for o in s["orphans"][:20]])):
+            if rows:
+                print(f"\n{title}\n" + "\n".join(rows))
+        if s["orphan_count"] > 20:
+            print(f"      … and {s['orphan_count'] - 20} more")
+    elif what == "path":
+        need(args, 3, 'graph path "one note" "another note"')
+        a, b = node(args[1]), node(args[2])
+        steps = g.path(graph, a["id"], b["id"])
+        if not steps:
+            print(f"nothing on the map leads from {a['label']} to "
+                  f"{b['label']}")
+            return
+        for step in steps:
+            if step["via"]:
+                print(f"   {step['via']['says']}"
+                      + ("" if step["via"]["confidence"] == "EXTRACTED"
+                         else "  (" + step["via"]["confidence"].lower() + ")"))
+            print(step["label"])
+    elif what == "explain":
+        need(args, 2, 'graph explain "a note"')
+        info = g.explain(graph, node(" ".join(args[1:]))["id"])
+        n = info["node"]
+        print(f"{n['label']} — {eng._brain_kind(n)}"
+              + (f"\n{n['source_file']}" if n.get("source_file") else ""))
+        for group in info["groups"]:
+            print(f"\n{group['says']}")
+            for item in group["items"]:
+                print(f"   {item['label']}"
+                      + ("" if item["confidence"] == "EXTRACTED"
+                         else "  (" + item["confidence"].lower() + ")"))
+        if not info["groups"]:
+            print("\nnothing links to it and it links to nothing")
+    elif what in ("about", "related", "notes"):
+        need(args, 2, 'graph about "a subject"')
+        said = " ".join(args[1:])
+        hits = g.related(graph, said, k=6, floor=0.15)
+        if not hits:
+            print("nothing in the notes bears on that")
+        for hit in hits:
+            print(f"{hit['score']:.2f}  {hit['label']}   "
+                  f"({', '.join(hit['why'])})")
+            text = g.passage(about["vault"], hit["source_file"], said, 200)
+            if text:
+                print(f"      {text}")
+    elif what == "export":
+        kind = args[1].lower() if len(args) > 1 else "json"
+        dest = eng.brain_export(kind)
+        print(f"written -> {dest}")
+        print("  an Obsidian canvas: open it in Obsidian from the ARIA folder"
+              if kind == "canvas" else
+              "  node-link JSON in the form of graphify's graph.json")
+    else:
+        raise ValueError("graph [summary] | path A B | explain X | about "
+                         "TOPIC | export [json|canvas]")
 
 
 def cmd_github(args):

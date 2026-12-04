@@ -834,6 +834,10 @@ class Handler(BaseHTTPRequestHandler):
                                "rules": "OUTPUT RULES" in system,
                                "skills": re.findall(
                                    r"--- SKILL: ([\w.-]+) ---", system),
+                               # notes of the brain put before the model
+                               "notes": [a or b for a, b in re.findall(
+                                   r"^- (?:“(.+?)”|\[\[(.+?)\]\]): ",
+                                   system + "\n" + prompt, re.M)],
                                "words": (re.findall(
                                    r"At most (\d+) words", system) or [""])[-1],
                                "max_tokens": body.get("max_tokens"),

@@ -20,6 +20,7 @@
     <a href="/" data-view="chat"><span class="ico">◆</span><span class="lbl">Chat</span></a>
     <a href="/projects" data-view="projects"><span class="ico">▣</span><span class="lbl">Projects</span><span class="pip" id="pip-projects"></span></a>
     <a href="/board" data-view="board"><span class="ico">▦</span><span class="lbl">Pipeline</span><span class="pip" id="pip-board"></span></a>
+    <a href="/brain" data-view="brain" title="the notes in your Obsidian vault and what connects them"><span class="ico">⬡</span><span class="lbl">Brain</span></a>
     <a href="/settings" data-view="settings"><span class="ico">⚙</span><span class="lbl">Settings</span></a>
   </nav>
 
@@ -103,6 +104,40 @@
         the model read, think token by token, decide, and move files.</div></div>
       </aside>
     </div>
+  </section>
+
+  <!-- =========================================================== brain -->
+  <!-- The notes of the Obsidian vault and what connects them. Read from
+       the vault each time; nothing here writes to it except Export. -->
+  <section class="view" id="view-brain" hidden>
+    <header class="bar" id="brain-bar">
+      <input id="brain-find" list="brain-names" placeholder="Find a note…" autocomplete="off" spellcheck="false">
+      <datalist id="brain-names"></datalist>
+      <div class="seg" id="brain-scope" title="which notes are on the map — either way she only reads them">
+        <button data-v="aria">her notes</button><button data-v="vault">whole vault</button>
+      </div>
+      <div class="seg" id="brain-source" hidden title="whose map this is: her own reading of the notes, or the graph graphify made of the vault">
+        <button data-v="aria">her map</button><button data-v="graphify">graphify’s</button>
+      </div>
+      <span class="grow"></span>
+      <div id="brain-show" title="what is drawn">
+        <button class="tgl" data-show="tags">tags</button>
+        <button class="tgl" data-show="missing" title="notes that are linked to but not written yet">unwritten</button>
+        <button class="tgl" data-show="inferred" title="connections she worked out herself: a note named without a link, two notes about the same thing">worked out</button>
+      </div>
+      <button class="btn" id="brain-fit" title="bring the whole map into view">Fit</button>
+      <button class="btn" id="brain-reread" title="read the vault again now">Re-read</button>
+      <button class="btn" id="brain-export" title="write the map into the vault as a file">Export…</button>
+    </header>
+    <div id="brain-layout">
+      <div id="brain-stage">
+        <canvas id="brain-canvas" tabindex="0" role="img" aria-label="The map of the brain"></canvas>
+        <div id="brain-tip" hidden></div>
+        <div id="brain-foot"></div>
+      </div>
+      <aside id="brain-side"></aside>
+    </div>
+    <div class="view-body" id="brain-empty" hidden></div>
   </section>
 
   <!-- ======================================================== settings -->

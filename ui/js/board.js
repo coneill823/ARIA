@@ -166,6 +166,7 @@ function handle(ev) {
       break;
     }
     case 'sources': closeTokens(); line('moved', '⌕ ' + ev.log); break;
+    case 'brain': closeTokens(); line('moved', '⬡ ' + ev.log); break;
     case 'question': closeTokens(); line('quest', '? needs you: ' + ev.questions.join(' | ')); break;
     case 'moved': case 'file_written': closeTokens(); line('moved', '→ ' + ev.to); break;
     case 'error': closeTokens(); line('err', '✗ ' + ev.log); break;

@@ -114,6 +114,8 @@ export async function submit(text) {
       } else if (ev.event === 'sources') {
         reply.sources = ev.sources || [];
         reply.question = ev.question || '';
+      } else if (ev.event === 'notes') {          // notes of the brain put before her
+        reply.notes = ev.notes || [];
       } else if (ev.event === 'action') {
         reply.content = ev.say || reply.content;
         action = ev;
@@ -141,6 +143,12 @@ export async function submit(text) {
   reply.pending = false;
   reply.status = '';
   if (action && action.action === 'needs-approval') reply.approve = action.slug;
+  if (action && action.focus && String(action.action).startsWith('brain-')) {
+    // an answer about the map: where on it, and the notes it went by
+    reply.map = { note: action.focus,
+                  to: action.path && action.path.length > 1 ? action.path[action.path.length - 1] : '' };
+    if (action.notes) reply.notes = action.notes;
+  }
   if (action && action.slug && action.where) {
     // a reply about a project: where it lives, and its files as links
     reply.project = { slug: action.slug, where: action.where,
@@ -181,6 +189,9 @@ function runAction(ev) {
       break;
     case 'capture':
       bus.emit('pipeline:changed');
+      break;
+    case 'brain-explain': case 'brain-path': case 'brain-find':
+      bus.emit('brain:show', ev);          // the open map follows the answer
       break;
     case 'approve': case 'autopilot-start': case 'autopilot-stop':
     case 'steer': case 'github-push': case 'task-decision': case 'assign':

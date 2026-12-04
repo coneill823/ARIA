@@ -355,3 +355,15 @@ aria:
   #   aria  = the notes she wrote herself, in <vault>/ARIA/
   #   vault = your whole vault (read only: she still writes in ARIA/ alone)
   brain_scope: aria
+  # Draw on the notes. When what you ask bears on notes in the vault, the
+  # passages that do are put in front of the model with your question, and
+  # the reply names the notes it went by; an idea being developed gets the
+  # same, and its research links to them. No model call is spent on finding
+  # them. Off: the map is still drawn, she just does not read from it.
+  brain_recall: true
+  # Whose map the Brain page shows and her answers about connections go by:
+  #   aria     = her own reading of the notes: links, tags, a note named
+  #              without a link, notes about the same thing
+  #   graphify = the graph graphify made of the vault, when there is one
+  #              (<vault>/graphify-out/graph.json) — see docs/INTEGRATIONS.md
+  brain_source: aria

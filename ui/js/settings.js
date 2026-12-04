@@ -297,7 +297,12 @@ function render() {
       choice('brain_scope', 'The Brain page maps', [
         ['aria', 'her own notes — the ARIA folder'],
         ['vault', 'the whole vault']],
-        'What is drawn as a graph, and what she may draw on when she answers. Either way she only reads here: what she writes still goes into ARIA/ alone.')),
+        'What is drawn as a graph, and what she may draw on when she answers. Either way she only reads here: what she writes still goes into ARIA/ alone.'),
+      toggle('brain_recall', 'Draw on the notes', 'when a question, or a new idea, has to do with notes on the map, she is shown the passages that bear on it — and says which note she went by'),
+      choice('brain_source', 'Whose map', [
+        ['aria', 'her own reading of the notes'],
+        ['graphify', 'graphify’s graph of the vault, when there is one']],
+        'graphify (github.com/Graphify-Labs/graphify) is a separate tool you can run on the vault yourself; if it has left a graphify-out/graph.json there, the Brain page and “how is X connected to Y” can use that graph instead. Without one, this changes nothing.')),
     section('Git & GitHub', 'Autopilot commits every verified task when a project is its own repository — on the branch aria/autopilot, never on your base branch.',
       toggle('autopilot_git', 'Commit each task', 'local commits only'),
       toggle('github_access', 'GitHub', cfg.gh ? 'push the branch and keep a pull request open (gh CLI found)' : 'needs the gh CLI: install it, then run gh auth login'),

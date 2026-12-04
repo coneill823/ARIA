@@ -3,7 +3,7 @@
 
   aria-ui [port]     default port 8700, binds to 127.0.0.1 only
 
-Stdlib only. The pages (/, /projects, /board, /agents, /settings) all
+Stdlib only. The pages (/, /projects, /board, /brain, /settings) all
 serve the same shell, ui/index.html; its assets come from /ui/<file>.
 
   GET  /api/state      what the shell polls: health, projects, switches
@@ -29,6 +29,12 @@ serve the same shell, ui/index.html; its assets come from /ui/<file>.
   POST /api/refine     {"slug", "feedback"} -> idea goes back to processing
   POST /api/export     {"slug"} -> publish project into the Obsidian vault
   POST /api/brain      {"text", "title"?, "sources"?} -> note in the vault
+  GET  /api/brain/graph?source=&scope=&fresh=   the map of the vault: its
+                       notes and connections, the groups, the numbers
+  GET  /api/brain/node?id=       one note: what it touches, how it begins
+  GET  /api/brain/path?from=&to=  the nearest way between two notes
+  POST /api/brain/export  {"what": json|canvas} -> the map as a file in
+                       <vault>/ARIA/ (graphify's JSON, an Obsidian canvas)
   POST /api/autopilot  {"slug", "action": approve|start|stop|steer|refine,
                         "text"?}
   POST /api/approve-task  {"slug", "id", "note"?}  a task that waits on you:
@@ -97,7 +103,8 @@ CONFIG_KEYS = ("obsidian_vault", "auto_pipeline", "business_plans",
                "autopilot_max_tasks", "autopilot_max_iterations",
                "autopilot_max_hours", "autopilot_stall_limit",
                "context_tokens", "thinking", "brevity", "autopilot_edits",
-               "output_skills", "brain_scope", "ollama_autostart",
+               "output_skills", "brain_scope", "brain_source",
+               "brain_recall", "ollama_autostart",
                "models_warm", "ollama_keep_alive", "ollama_command",
                "giant_general",
                "giant_research",
@@ -222,6 +229,8 @@ def config_view():
         "autopilot_edits": cfg["autopilot_edits"],
         "output_skills": ", ".join(cfg["output_skills"]),
         "brain_scope": cfg["brain_scope"],
+        "brain_source": cfg["brain_source"],
+        "brain_recall": cfg["brain_recall"],
         "ollama_autostart": cfg["ollama_autostart"],
         "models_warm": cfg["models_warm"],
         "ollama_keep_alive": cfg["ollama_keep_alive"],
@@ -423,6 +432,17 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(eng.project_view(arg("slug")))
         elif path == "/api/project/team":
             self.send_json(eng.project_team(arg("slug")))
+        elif path == "/api/brain/graph":
+            self.send_json(eng.brain_graph_view(
+                arg("source") or None, arg("scope") or None,
+                force=bool(arg("fresh"))))
+        elif path == "/api/brain/node":
+            self.send_json(eng.brain_node(
+                arg("id"), arg("source") or None, arg("scope") or None))
+        elif path == "/api/brain/path":
+            self.send_json(eng.brain_path(
+                arg("from"), arg("to"), arg("source") or None,
+                arg("scope") or None))
         elif path == "/api/output":
             self.send_json(eng.output_report(
                 int(arg("days") or 7) if (arg("days") or "7").isdigit()
@@ -575,6 +595,14 @@ class Handler(BaseHTTPRequestHandler):
                 p = eng.brain_note(text("text"), title=text("title") or None,
                                    source="ui")
             self.send_json({"ok": True, "path": str(p), "name": p.stem})
+        elif path == "/api/brain/export":
+            p = eng.brain_export(text("what") or "json")
+            # (both files are written into her own folder of the vault)
+            self.send_json({
+                "ok": True, "path": str(p), "name": p.name,
+                "open": eng.aria_graph.obsidian_link(
+                    eng._vault(), f"{eng.aria_graph.ROOT_FOLDER}/{p.name}")
+                if p.suffix == ".canvas" else ""})
         elif path == "/api/config":
             # The page posts every field. Only a field that no longer says
             # what the page was showing is a change of the owner's — a
@@ -775,7 +803,9 @@ class Handler(BaseHTTPRequestHandler):
             if intent is None:
                 eng.converse(messages, skill=body.get("skill") or None,
                              on_token=token, on_status=lambda t: emit(
-                                 {"event": "status", "text": t}))
+                                 {"event": "status", "text": t}),
+                             on_notes=lambda notes: emit(
+                                 {"event": "notes", "notes": notes}))
             elif action in ("triage", "develop"):
                 emit({"event": "action", "action": action,
                       "say": f"On it — running {action} now."})
@@ -1016,6 +1046,7 @@ def main():
         target=lambda: eng.models_wake(
             notify=lambda t: print("models:", t, flush=True)),
         daemon=True).start()
+    eng.brain_warm()         # the vault read into the map, in the background
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     BOOT.update(eng.server_mark(port))
     print(f"A.R.I.A. UI -> http://127.0.0.1:{port}  (Ctrl+C to stop)")

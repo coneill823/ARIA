@@ -37,6 +37,7 @@ from pathlib import Path
 
 import aria_brain
 import aria_garage
+import aria_graph
 import aria_git
 import aria_run
 import aria_voice
@@ -225,6 +226,13 @@ def config():
         # vault ("aria"), or all of it, read only ("vault")
         "brain_scope": (lambda v: v if v in ("aria", "vault") else "aria")(
             find("brain_scope", "aria").split(" #")[0].strip().lower()),
+        # whose map that is: her own reading of the notes, or the graph
+        # graphify made of the vault, when there is one
+        "brain_source": (lambda v: v if v in ("aria", "graphify")
+                         else "aria")(
+            find("brain_source", "aria").split(" #")[0].strip().lower()),
+        # whether notes that bear on a question are put before the model
+        "brain_recall": flag("brain_recall", "true"),
         # the everyday model server: started when she starts, the quick
         # model loaded, and kept loaded this long between uses
         "ollama_autostart": flag("ollama_autostart", "true"),
@@ -2268,6 +2276,23 @@ def develop_run(emit, slugs=None):
                 research_prompt = RESEARCH_PROMPT + body.strip()
                 disclaimer = RESEARCH_DISCLAIMER
                 thinking = "recalling prior art (unverified — no web sources)"
+            # … and on what the owner has already written down about it:
+            # looked up by their own words, not the note's scaffolding
+            # (an idea is a longer text than a question, so a note scores
+            # lower against it: the bar is set a little lower)
+            notes = brain_recall(excerpt(body, 4000) or body, k=3,
+                                 floor=0.2, skip_slug=slug, wait=True)
+            if notes:
+                research_prompt += (
+                    "\n\n## What the owner's own notes already say\n"
+                    "(From their Obsidian vault. Build on these where they "
+                    "bear on the idea, and name the note in [[double "
+                    "brackets]] when you do.)\n" + "".join(
+                        f"- [[{n['name']}]]: {n['text']}\n" for n in notes))
+                emit({"event": "brain", "log": f"{slug}: " + (
+                    "one note in the brain bears" if len(notes) == 1
+                    else f"{len(notes)} notes in the brain bear")
+                    + " on this — " + _and([n["name"] for n in notes])})
             emit({"event": "prompt", "label": "research prompt",
                   "text": research_prompt})
             emit({"event": "thinking", "label": thinking})
@@ -2283,6 +2308,12 @@ def develop_run(emit, slugs=None):
             if found["sources"]:
                 research_body += ("\n\n## Sources\n\n"
                                   + format_sources(found["sources"]))
+            if notes:
+                # written by the engine, not the model: once the project is
+                # in the vault these are links on the map
+                research_body += (
+                    "\n\n## Related notes in your brain\n\n" + "".join(
+                        f"- [[{n['name']}]]\n" for n in notes))
             emit({"event": "prompt", "label": "plan prompt",
                   "text": PLANNER_SYSTEM + "\n\n---\n\n" + plan_prompt})
             emit({"event": "thinking", "label": "drafting proposed plan"})
@@ -2940,6 +2971,313 @@ def brain_journal(line):
     return None
 
 
+# ---- the map of the brain (aria_graph): the notes and what connects them
+#
+# Read from the vault, never written into it (except the two files the
+# owner asks for). The map is her own reading of the notes — links, tags,
+# names said in passing, notes about the same thing — or, where the owner
+# ran graphify on the vault and chose it, the graph that made.
+
+GraphError = aria_graph.GraphError
+
+
+def brain_map(source=None, scope=None, force=False, cfg=None):
+    """(the map, what it is a map of). BrainError without a vault."""
+    cfg = cfg or config()
+    vault = _vault(cfg)
+    scope = scope if scope in ("aria", "vault") else cfg["brain_scope"]
+    source = source if source in ("aria", "graphify") else cfg["brain_source"]
+    theirs = aria_graph.graphify_file(vault)
+    graph, note = None, ""
+    if source == "graphify":
+        if theirs:
+            try:
+                graph = aria_graph.load_json(theirs["path"])
+            except GraphError as exc:
+                note = (f"graphify's graph could not be read ({exc}) — "
+                        "this is my own map of the notes.")
+        else:
+            note = ("There is no graphify graph in the vault "
+                    "(graphify-out/graph.json) — this is my own map.")
+    used = "graphify" if graph is not None else "aria"
+    if graph is None:
+        graph = aria_graph.load(vault, scope, force=force)
+    return graph, {"vault": str(vault), "name": vault.name, "scope": scope,
+                   "source": used, "graphify": theirs, "note": note}
+
+
+def brain_graph_view(source=None, scope=None, force=False):
+    """Everything the Brain page draws, or why there is nothing to draw."""
+    cfg = config()
+    if not brain_ready(cfg):
+        return {"ready": False, "vault": cfg["obsidian_vault"],
+                "why": ("That folder does not exist: " + cfg["obsidian_vault"]
+                        if cfg["obsidian_vault"] else
+                        "No Obsidian vault is set yet.")}
+    graph, about = brain_map(source, scope, force, cfg)
+    meta = graph["graph"]
+    return {"ready": True, **about, "recall": cfg["brain_recall"],
+            "built": meta.get("built_at", ""),
+            "common_tags": meta.get("common_tags", []),
+            "truncated": meta.get("truncated", 0),
+            "summary": aria_graph.summary(graph), **aria_graph.view(graph)}
+
+
+def brain_node(node_id, source=None, scope=None):
+    """One note of the map: what it is, what it touches, how it begins,
+    and the link that opens it in Obsidian."""
+    graph, about = brain_map(source, scope)
+    info = aria_graph.explain(graph, str(node_id))
+    if info is None:
+        raise ValueError("that note is not on the map (any more)")
+    rel = str(info["node"].get("source_file") or "")
+    info.update(text="", open="", said=_brain_kind(info["node"]))
+    if info["node"]["kind"] in ("note", "outside") \
+            and rel.lower().endswith(".md"):
+        info["text"] = aria_graph.note_text(about["vault"], rel)
+        info["open"] = aria_graph.obsidian_link(about["vault"], rel)
+    return info
+
+
+def brain_path(a, b, source=None, scope=None):
+    """The nearest way between two notes of the map: its steps, and the
+    same in a sentence."""
+    graph, _ = brain_map(source, scope)
+    a, b = str(a), str(b)
+    if a not in graph["_by_id"] or b not in graph["_by_id"]:
+        raise ValueError("that note is not on the map (any more)")
+    steps = aria_graph.path(graph, a, b)
+    return {"steps": steps, "say": _brain_path_say(graph, steps, a, b)}
+
+
+def brain_export(what="json"):
+    """Write her own map into the vault's ARIA folder: as JSON in
+    graphify's form, or as an Obsidian canvas. Returns the file's path.
+    (Always her reading of the notes — a graph graphify made is already a
+    file of its own.)"""
+    graph, about = brain_map(source="aria")
+    if what == "canvas":
+        return aria_graph.write_canvas(about["vault"], graph)
+    if what != "json":
+        raise ValueError("export json or canvas")
+    return aria_graph.write_json(about["vault"], graph)
+
+
+def _and(names, most=3):
+    """'a, b and c' — 'a, b and 4 more' when there are many."""
+    names = list(names)
+    if len(names) > most + 1:
+        names = names[:most] + [f"{len(names) - most} more"]
+    if len(names) < 2:
+        return "".join(names)
+    return ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def _brain_kind(node):
+    """What a node of the map is, in a few words."""
+    kind = node.get("kind")
+    if kind == "note":
+        return {"project": "a project hub of mine",
+                "document": "one of the papers of "
+                            + (node.get("slug") or "a project"),
+                "research": "research I kept",
+                "journal": "a page of my journal",
+                "note": "a note you dictated to me"}.get(
+                    node.get("type"), "one of your notes")
+    return {"outside": "a note of yours, outside my folder",
+            "missing": "a note that is linked to but not written yet",
+            "tag": "a tag"}.get(kind) or \
+        f"a {str(node.get('file_type') or 'node').replace('_', ' ')} node"
+
+
+_BRAIN_STEP = {("references", True): "links to",
+               ("references", False): "is linked from",
+               ("mentions", True): "mentions",
+               ("mentions", False): "is mentioned in",
+               ("tagged", True): "is tagged",
+               ("tagged", False): "is also on",
+               ("semantically_similar_to", True): "is about the same things as",
+               ("semantically_similar_to", False): "is about the same things as"}
+
+
+def _brain_path_say(graph, steps, a="", b=""):
+    name = lambda i: aria_graph.plain_name(graph["_by_id"][i]["label"]) \
+        if i in graph["_by_id"] else str(i)
+    if not steps:
+        return (f"Nothing on the map leads from {name(a)} to {name(b)} — "
+                "no chain of links, tags or shared subjects joins them.")
+    if len(steps) == 1:
+        return f"That is one and the same note: {name(steps[0]['id'])}."
+    said = []
+    for prev, step in zip(steps, steps[1:]):
+        via = step["via"]
+        how = _BRAIN_STEP.get((via["relation"], via["out"]))
+        words = via["relation"].replace("_", " ")
+        said.append(
+            f"{name(prev['id'])} {how} {name(step['id'])}" if how else
+            f"{name(prev['id'])} {words} {name(step['id'])}" if via["out"]
+            else f"{name(step['id'])} {words} {name(prev['id'])}")
+    hops = len(steps) - 1
+    out = (f"{name(steps[0]['id'])} and {name(steps[-1]['id'])} are "
+           + ("directly connected: " if hops == 1 else f"{hops} steps apart: ")
+           + "; ".join(said) + ".")
+    if any(s["via"]["confidence"] != "EXTRACTED" for s in steps[1:]):
+        out += (" Where I say “mentions” or “about the same things”, that "
+                "is my reading of the notes, not a link someone wrote."
+                if graph["graph"].get("built_by") == "aria" else
+                " Some of those steps are inferred, not written down.")
+    return out
+
+
+def _brain_explain_say(graph, node_id):
+    info = aria_graph.explain(graph, node_id)
+    node = info["node"]
+    name = aria_graph.plain_name(node["label"])
+    if not info["groups"]:
+        return (f"{name} is {_brain_kind(node)}, and it stands alone: "
+                "nothing links to it and it links to nothing.")
+    parts = []
+    for g in info["groups"]:
+        how = _BRAIN_STEP.get((g["relation"], g["out"])) or (
+            g["relation"].replace("_", " ") if g["out"]
+            else "is what these " + g["relation"].replace("_", " ") + ":")
+        parts.append(how + " " + _and(
+            [aria_graph.plain_name(i["label"]) for i in g["items"]]))
+    return (f"{name} is {_brain_kind(node)}. It " + "; ".join(parts) + ".")
+
+
+def _brain_summary_say(graph, about):
+    s = aria_graph.summary(graph)
+    mine = about["source"] == "aria"
+    if not s["nodes"]:
+        return ("There are no notes of mine in the vault yet — say “note to "
+                "brain: …” and the map begins."
+                if mine and about["scope"] == "aria" else
+                "The map is empty: I found no notes to read.")
+    written = s["confidence"].get("EXTRACTED", 0)
+    out = [(f"The map covers {s['notes']} note{'s' if s['notes'] != 1 else ''}"
+            + (" of mine" if mine and about["scope"] == "aria" else
+               " across your whole vault" if mine else
+               f" and {s['other']} other things, from graphify's graph")
+            + f" and {s['links']} connections — {written} written down"
+            + (f", {s['links'] - written} worked out" if s["links"] > written
+               else "") + ".")]
+    if s["hubs"]:
+        out.append("The most connected: " + _and(
+            [f"{aria_graph.plain_name(h['label'])} ({h['degree']})"
+             for h in s["hubs"][:3]]) + ".")
+    if len(s["communities"]) > 1:
+        out.append(f"They fall into {len(s['communities'])} groups; the "
+                   "largest gather around " + _and(
+                       [aria_graph.plain_name(c["name"])
+                        for c in s["communities"][:3]]) + ".")
+    if s["orphan_count"]:
+        out.append((f"{s['orphan_count']} notes have" if s["orphan_count"] > 1
+                    else "One note has") + " no link to or from anything"
+                   + (": " if s["orphan_count"] < 4 else ", for example ")
+                   + _and([aria_graph.plain_name(o["label"])
+                           for o in s["orphans"][:3]], most=3) + ".")
+    return " ".join(out)
+
+
+def brain_recall(text, k=2, floor=0.3, skip_slug="", wait=False):
+    """The notes that bear on `text`, each with the passage that does:
+    [{"id", "name", "file", "text", "score"}]. Nothing — at once — without
+    a vault, with recall switched off, or while the map is still being
+    read for the first time (unless `wait`): a reply never waits for it.
+    Her own journal is left out (it names every project every day), and so
+    are the papers of the project being asked about."""
+    cfg = config()
+    if not cfg["brain_recall"] or not brain_ready(cfg) \
+            or not isinstance(text, str) or not text.strip():
+        return []
+    try:
+        vault = _vault(cfg)
+        graph = (aria_graph.load if wait else aria_graph.peek)(
+            vault, cfg["brain_scope"])
+        if not graph:
+            return []
+        out = []
+        for hit in aria_graph.related(graph, text, k=k + 4, floor=floor):
+            node = graph["_by_id"][hit["id"]]
+            if (len(hit["why"]) < 2 and not hit["named"]) \
+                    or node.get("type") == "journal" \
+                    or (skip_slug and node.get("slug") == skip_slug):
+                continue
+            said = aria_graph.passage(vault, hit["source_file"], text)
+            if said:
+                out.append({"id": hit["id"], "name": hit["label"],
+                            "file": hit["source_file"], "text": said,
+                            "score": hit["score"]})
+            if len(out) >= k:
+                break
+        return out
+    except Exception:
+        return []
+
+
+def brain_warm():
+    """Read the vault into the map in the background, so the first
+    question that could use a note does not go without it."""
+    try:
+        cfg = config()
+        if brain_ready(cfg):
+            aria_graph.peek(_vault(cfg), cfg["brain_scope"])
+    except Exception:
+        pass
+
+
+BRAIN_NOTES_SAY = (
+    "From the owner's own notes (their Obsidian vault). When one answers "
+    "the question, go by it and say which note; when none does, ignore "
+    "them:\n")
+
+
+def brain_answer(intent):
+    """The reply to a question about the map (see _detect_graph): {"say",
+    and for the Brain page "focus" (a note's id) or "path" (ids)}."""
+    action = intent["action"]
+    graph, about = brain_map()
+    if action == "brain-summary":
+        return {"say": _brain_summary_say(graph, about)
+                + (" " + about["note"] if about["note"] else "")}
+    if action == "brain-find":
+        hits = aria_graph.related(graph, intent["text"], k=3, floor=0.15)
+        exact = aria_graph.find(graph, intent["text"], kinds=("note",))
+        if exact and exact["id"] not in [h["id"] for h in hits]:
+            hits = [{"id": exact["id"], "label": exact["label"],
+                     "source_file": exact.get("source_file", "")}] + hits[:2]
+        if not hits:
+            return {"say": "Nothing in the notes I can read bears on "
+                           f"“{intent['text']}”."}
+        said = []
+        for h in hits:
+            text = aria_graph.passage(about["vault"], h["source_file"],
+                                      intent["text"], limit=170)
+            said.append(f"“{aria_graph.plain_name(h['label'])}”"
+                        + (f": {text}" if text else ""))
+        return {"say": (f"{len(hits)} notes bear on that. " if len(hits) > 1
+                        else "One note bears on that. ") + " ".join(
+                            t if t.endswith((".", "…", "!", "?")) else t + "."
+                            for t in said),
+                "focus": hits[0]["id"],
+                "notes": [{"id": h["id"], "name": h["label"]} for h in hits]}
+    unknown = lambda said: (f"I can't find a note called “{said}” on the "
+                            "map of the brain.")
+    if action == "brain-explain":
+        if not intent.get("id"):
+            return {"say": unknown(intent["said"])}
+        return {"say": _brain_explain_say(graph, intent["id"]),
+                "focus": intent["id"]}
+    if not intent.get("from") or not intent.get("to"):
+        return {"say": unknown(intent["b"] if intent.get("from")
+                               else intent["a"])}
+    steps = aria_graph.path(graph, intent["from"], intent["to"])
+    return {"say": _brain_path_say(graph, steps, intent["from"], intent["to"]),
+            "path": [s["id"] for s in steps],
+            "focus": intent["from"]}
+
+
 def _project_doc(proj, name):
     for f in (proj / "docs" / f"{name}.md", proj / f"{name}.md"):
         if f.is_file():
@@ -3406,6 +3744,57 @@ INTENT_BRAIN = re.compile(
     r"(?:my |the )?(?:second brain|brain|obsidian|vault)|brain note|"
     r"remember (?:this )?in (?:my |the )?(?:brain|obsidian|vault))\b"
     r"[:,]?\s*(.*)$", re.I | re.S)
+# Questions about the map of the brain. "How is X connected to Y" is asked
+# of many things, so those two are only taken as questions about the brain
+# when the notes they name are on the map, or the sentence says "in my
+# brain" (see _detect_graph).
+_IN_BRAIN = (r"(?P<cue>\s+(?:in|on|from)\s+(?:my|the)\s+(?:second\s+)?"
+             r"(?:brain|notes|vault|graph|map|obsidian))?\s*\??\s*$")
+INTENT_GRAPH_PATH = re.compile(
+    r"^\s*(?:(?:how|where)\s+(?:is|are|does|do)\s+(?P<a1>.+?)\s+"
+    r"(?:connect(?:ed)?|link(?:ed)?|relate(?:d)?|tied?)\s+(?:to|with)\s+"
+    r"(?P<b1>.+?)"
+    r"|what\s+(?:connects|links|ties|relates|joins)\s+(?P<a2>.+?)\s+"
+    r"(?:and|to|with)\s+(?P<b2>.+?)"
+    r"|(?:(?:show|find|give|what(?:'s|\s+is))\s+)?(?:me\s+)?(?:the\s+)?"
+    r"(?:path|connection|link|route|way)s?\s+(?:between|from)\s+"
+    r"(?P<a3>.+?)\s+(?:and|to)\s+(?P<b3>.+?)"
+    r"|(?:is|are)\s+(?P<a4>.+?)\s+(?:connected|linked|related)\s+"
+    r"(?:to|with)\s+(?P<b4>.+?))" + _IN_BRAIN, re.I)
+INTENT_GRAPH_EXPLAIN = re.compile(
+    r"^\s*(?:what(?:'s|\s+is|\s+are)?\s+(?:connected|linked|related|tied)"
+    r"\s+(?:to|with)\s+(?P<x1>.+?)"
+    r"|what\s+(?:links|connects|points|leads)\s+to\s+(?P<x2>.+?)"
+    r"|what\s+does\s+(?P<x3>.+?)\s+(?:link|connect|point|lead)\s+to"
+    r"|(?:show|explain|list|give)\s+(?:me\s+)?(?:the\s+)?(?:connections|"
+    r"links|neighbou?rs)\s+(?:of|for|to|from|around)\s+(?P<x4>.+?))"
+    + _IN_BRAIN, re.I)
+INTENT_GRAPH_NOTES = re.compile(
+    r"^\s*(?:what\s+(?:do|does)\s+(?:my|the)\s+(?:notes|brain|vault)\s+"
+    r"(?:say|have|know|hold)\s+(?:about|on)\s+(?P<q1>.+?)"
+    r"|what\s+(?:do\s+(?:i|we|you)\s+have|have\s+(?:i|we)\s+got|is\s+"
+    r"there)\s+(?:on|about)\s+(?P<q2>.+?)\s+in\s+(?:my|the)\s+"
+    r"(?:notes|brain|vault)"
+    r"|(?:search|look\s+(?:in|through)|check)\s+(?:my|the)\s+"
+    r"(?:notes|brain|vault)\s+(?:for|about|on)\s+(?P<q3>.+?)"
+    r"|(?:find|any)\s+notes\s+(?:about|on)\s+(?P<q4>.+?)"
+    r"|(?:which|what)\s+notes\s+(?:are\s+)?(?:about|on|mention|cover)\s+"
+    r"(?P<q5>.+?))\s*\??\s*$", re.I)
+INTENT_GRAPH_SUMMARY = re.compile(
+    r"^\s*(?:what(?:'s|\s+is)\s+in\s+(?:my|the)\s+(?:second\s+)?"
+    r"(?:brain|vault)"
+    r"|(?:(?:give|tell)\s+me\s+)?(?:an?\s+|the\s+)?(?:summary|overview|"
+    r"stats|shape)\s+of\s+(?:my|the)\s+(?:second\s+)?(?:brain|notes|"
+    r"vault|graph)"
+    r"|(?:brain|graph|vault)\s+(?:summary|overview|stats|report)"
+    r"|how\s+(?:big|large|connected)\s+is\s+(?:my|the)\s+(?:second\s+)?"
+    r"(?:brain|vault|graph)"
+    r"|(?:what|which)\s+(?:are|is)\s+(?:my|the)\s+(?:most\s+connected|"
+    r"biggest|main|central)\s+notes?"
+    r"|(?:what|which)\s+notes\s+(?:are\s+|have\s+)?(?:(?:not\s+|un)"
+    r"(?:linked|connected)|no\s+links|orphan(?:s|ed)?|on\s+their\s+own)"
+    r"|summari[sz]e\s+(?:my|the)\s+(?:second\s+)?(?:brain|notes|vault))"
+    r"\s*\??\s*$", re.I)
 INTENT_GITHUB = re.compile(
     r"^\s*(?:(?:push|publish|send)\s+(.+?)\s+to\s+github|(?:open|create|"
     r"make)\s+(?:a\s+)?(?:pr|pull\s+request)\s+(?:for|on)\s+(.+?))\s*$",
@@ -3439,7 +3828,11 @@ VIEWS = {"chat": "chat", "conversation": "chat", "home": "chat",
          "skills": "projects", "missions": "board",
          "brain": "brain", "graph": "brain", "brain graph": "brain",
          "knowledge graph": "brain", "second brain": "brain",
-         "obsidian": "brain", "vault": "brain",
+         "obsidian": "brain", "vault": "brain", "brain map": "brain",
+         "map": "brain", "map of my brain": "brain",
+         "map of the brain": "brain", "graph of my notes": "brain",
+         "map of my notes": "brain", "notes graph": "brain",
+         "note graph": "brain",
          "orb": "orb", "focus mode": "orb", "voice": "orb",
          "settings": "settings", "preferences": "settings"}
 PROJECT_TABS = {"gantt": "gantt", "gantt chart": "gantt", "timeline": "gantt",
@@ -3483,7 +3876,10 @@ def command_phrases(cfg=None):
     if cfg["web_access"]:
         out += ["search for <topic>", "read <url>"]
     if cfg["obsidian_vault"]:
-        out.append("note to brain: <text>")
+        out += ["note to brain: <text>", "what's in my brain",
+                "what is connected to <note>",
+                "how is <note> connected to <note>",
+                "what do my notes say about <topic>"]
     if cfg["github_access"]:
         out.append("push <project> to github")
     return out
@@ -3559,6 +3955,44 @@ def detect_intent(text):
     return found
 
 
+def _detect_graph(text, cfg):
+    """A question about the map of the brain, or None."""
+    if INTENT_GRAPH_SUMMARY.match(text):
+        return {"action": "brain-summary"}
+    m = INTENT_GRAPH_NOTES.match(text)
+    if m:
+        return {"action": "brain-find", "text": next(
+            g for g in m.group("q1", "q2", "q3", "q4", "q5") if g
+        ).strip(" ?.\"'“”")}
+    one, two = INTENT_GRAPH_EXPLAIN.match(text), INTENT_GRAPH_PATH.match(text)
+    m = one or two
+    if not m:
+        return None
+    clean = lambda g: re.sub(r"^(?:the|my|a|an)\s+", "", g.strip(
+        " ?.\"'“”"), flags=re.I)
+    if not brain_ready(cfg):
+        # said of the brain in so many words: say why there is no answer
+        return {"action": "brain-summary"} if m.group("cue") else None
+    try:
+        graph = brain_map(cfg=cfg)[0]
+    except Exception:
+        return None
+    if one:
+        said = clean(next(g for g in one.group("x1", "x2", "x3", "x4") if g))
+        node = aria_graph.find(graph, said)
+        if node or one.group("cue"):
+            return {"action": "brain-explain", "said": said,
+                    "id": node["id"] if node else ""}
+        return None
+    n = next(i for i in "1234" if two.group("a" + i))
+    a, b = clean(two.group("a" + n)), clean(two.group("b" + n))
+    na, nb = aria_graph.find(graph, a), aria_graph.find(graph, b)
+    if (na and nb) or two.group("cue"):
+        return {"action": "brain-path", "a": a, "b": b,
+                "from": na["id"] if na else "", "to": nb["id"] if nb else ""}
+    return None
+
+
 def _detect(text, cfg):
     m = INTENT_SKILL_ON.match(text)
     if m:
@@ -3579,6 +4013,9 @@ def _detect(text, cfg):
     m = INTENT_BRAIN.match(text)
     if m:
         return {"action": "brain-note", "text": m.group(1).strip()}
+    found = _detect_graph(text, cfg)
+    if found:
+        return found
     m = INTENT_GITHUB.match(text)
     if m:
         slug = match_project(m.group(1) or m.group(2))
@@ -4010,6 +4447,12 @@ def perform(intent, source="chat"):
                            say=f"Written to your brain as “{path.stem}”.")
             except BrainError as exc:
                 out["say"] = str(exc)
+    elif action in ("brain-summary", "brain-find", "brain-explain",
+                    "brain-path"):
+        try:
+            out.update(brain_answer(intent))
+        except (BrainError, GraphError) as exc:
+            out["say"] = str(exc)
     elif action == "github-push":
         try:
             info = project_push(intent["slug"])
@@ -4071,7 +4514,7 @@ def _patience():
 
 
 def converse(messages, on_token=None, skill=None, patience=None,
-             on_status=None):
+             on_status=None, on_notes=None):
     """Persona chat (fast tier). With `skill`, that skill's instructions are
     loaded into the system prompt so any model — not just Claude — can
     follow them.
@@ -4079,7 +4522,10 @@ def converse(messages, on_token=None, skill=None, patience=None,
     A reply always comes back in bounded time: if the model has not begun
     to answer within `patience` seconds (default: see _patience) — it is
     busy with autopilot's own work, or still loading — she says so, and
-    where things stand, instead of leaving the chat hanging."""
+    where things stand, instead of leaving the chat hanging.
+
+    Notes of the brain that bear on what was asked are put before the
+    model with it (brain_recall); `on_notes` is told which."""
     cfg = config()
     last = next((m.get("content", "") for m in reversed(messages)
                  if m.get("role") == "user"), "")
@@ -4091,6 +4537,13 @@ def converse(messages, on_token=None, skill=None, patience=None,
                       f"{project_status_text(slug)}\n")
         except Exception:
             detail = ""
+    notes = brain_recall(last, skip_slug=slug or "") \
+        if isinstance(last, str) and not skill else []
+    if notes:
+        detail += BRAIN_NOTES_SAY + "".join(
+            f"- “{n['name']}”: {n['text']}\n" for n in notes)
+        if on_notes:
+            on_notes([{"id": n["id"], "name": n["name"]} for n in notes])
     system = CHAT_SYSTEM.format(
         summary=board_summary_text(), detail=detail,
         web_fact=WEB_FACT_ON if cfg["web_access"] else WEB_FACT_OFF,
@@ -5930,7 +6383,7 @@ _BOOL_KEYS = {"auto_pipeline", "business_plans", "web_access",
               "github_access", "ollama_autostart", "models_warm",
               "brain_journal", "autopilot_git", "autopilot_refine",
               "desktop_notifications", "giants_free_memory",
-              "autopilot_edits"}
+              "autopilot_edits", "brain_recall"}
 _CHOICE_KEYS = {
     "web_search": {"auto", "duckduckgo", "brave", "searxng", "wikipedia",
                    "none"},
@@ -5939,6 +6392,7 @@ _CHOICE_KEYS = {
     "thinking": {"auto", "always", "never"},
     "brevity": set(BREVITY),
     "brain_scope": {"aria", "vault"},
+    "brain_source": {"aria", "graphify"},
     "autopilot_checks": {"sandbox", "direct", "off"},
     "engine": {"ollama", "claude"},
     "voice_engine": {"auto", "local", "browser"},
