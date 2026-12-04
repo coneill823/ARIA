@@ -265,6 +265,28 @@ aria:
   # asked for again without it, whatever this is set to.
   thinking: auto
 
+  # How much the models write. Every word is paid for in time: on a big
+  # model that does not fit on the graphics card, a page of text is
+  # minutes. (The principle is ponytail's — the smallest answer that fully
+  # does the job: github.com/DietrichGebert/ponytail.)
+  #   off   = nothing is asked and nothing is limited
+  #   lite  = every call is told to give only what was asked for; the
+  #           limits are half as wide again
+  #   full  = that, a length for each kind of answer with a stop behind
+  #           it, and no reasoning before answers that are short or are
+  #           themselves a document
+  #   ultra = lengths and stops at six tenths; only planning, tasks and
+  #           code review reason first
+  # `aria output` shows what was written, by kind of call: measure a week
+  # at one level against a week at another rather than take it on trust.
+  brevity: full
+
+  # A task changes a file that exists by sending only the lines that
+  # change (SEARCH/REPLACE edits) instead of writing the whole file out
+  # again: far less writing, and a file too long for the model's window
+  # can be changed at all. false = whole files, as before.
+  autopilot_edits: true
+
   # After the goal is met and audited:  improve = keep going with
   # improvements until you stop her (or she runs out of improvements
   # worth making);  stop = write the final report and stand down.
@@ -322,3 +344,7 @@ aria:
   # project hubs, notes you dictate ("note to brain: …"), research she
   # did, and — when this is on — a daily journal of what she worked on.
   brain_journal: true
+  # What the Brain page maps, and what she may draw on when she answers:
+  #   aria  = the notes she wrote herself, in <vault>/ARIA/
+  #   vault = your whole vault (read only: she still writes in ARIA/ alone)
+  brain_scope: aria

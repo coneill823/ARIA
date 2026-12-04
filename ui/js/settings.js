@@ -21,6 +21,15 @@ const STATE_SAY = {
 
 const took = s => (s < 90 ? Math.round(s) + ' s' : (s / 60).toFixed(1) + ' min');
 
+// What the models wrote in the last week, from this machine's own record.
+function writtenLine(w) {
+  if (!w || !w.calls) return 'Nothing is on record yet: the count starts with the next model call.';
+  const share = w.tokens ? Math.round(100 * w.thought / w.tokens) : 0;
+  return 'In the last 7 days: ' + w.calls + ' calls wrote about ' + w.tokens.toLocaleString() + ' tokens ('
+    + w.per_call.toLocaleString() + ' a call, ' + share + '% of it reasoning)'
+    + (w.cut ? '; ' + w.cut + ' met their limit.' : '.');
+}
+
 // The outcome of the last end-to-end test: the proof that this model
 // really loads and answers on this machine (or the reason it does not).
 function testLine(row) {
@@ -238,7 +247,14 @@ function render() {
         ['auto', 'automatic — reason where there is time and room for it'],
         ['always', 'always — leave every model to itself'],
         ['never', 'never — ask for the answer alone']],
-        'For models that think at length before they answer (qwen3, deepseek-r1). Reasoning costs time and room in the window: on "auto" chat and triage stay quick, and the bigger calls reason only if the window can hold the reasoning and the answer — a larger context window lets her think more. The deep tier and the giants are left alone.')),
+        'For models that think at length before they answer (qwen3, deepseek-r1). Reasoning costs time and room in the window: on "auto" chat and triage stay quick, and the bigger calls reason only if the window can hold the reasoning and the answer — a larger context window lets her think more. The deep tier and the giants are left alone.'),
+      choice('brevity', 'How much she writes', [
+        ['full', 'brief — a length for every kind of answer, and a stop behind it'],
+        ['ultra', 'briefest — shorter still, and reasoning only where a project stands on it'],
+        ['lite', 'lighter — told to give only what was asked for, wider limits'],
+        ['off', 'no limits — as it was before']],
+        'Every word a local model writes costs time; a page of it is minutes. ' + writtenLine(cfg.written)
+        + ' The same numbers by kind of call: aria output.')),
     section('Giant models', 'Your biggest models, one role each. When a task needs one, A.R.I.A. starts its llama-server and unloads the others first — giants share one GPU and one page cache. A model that is still downloading is skipped until every part is there.',
       h('div', { id: 'giant-rows' }, Object.values((cfg.garage || {}).roles || {}).map(giantRow)),
       h('div', { class: 'field' }, h('label', { text: 'Find models' }),
@@ -277,7 +293,11 @@ function render() {
       text('web_allowlist', 'Limit fetching to', 'Comma-separated sites. Empty = any public site. Your local network is always off limits.', 'en.wikipedia.org, docs.python.org')),
     section('Obsidian brain', 'She writes only inside <vault>/ARIA/: project hubs, notes you dictate (“note to brain: …”), research with its sources, and a daily journal.',
       text('obsidian_vault', 'Vault folder', cfg.obsidian_vault ? (cfg.brain_ready ? 'connected' : 'that folder does not exist') : 'not set', '/home/you/Documents/SecondBrain'),
-      toggle('brain_journal', 'Daily journal', 'a line for each thing she does')),
+      toggle('brain_journal', 'Daily journal', 'a line for each thing she does'),
+      choice('brain_scope', 'The Brain page maps', [
+        ['aria', 'her own notes — the ARIA folder'],
+        ['vault', 'the whole vault']],
+        'What is drawn as a graph, and what she may draw on when she answers. Either way she only reads here: what she writes still goes into ARIA/ alone.')),
     section('Git & GitHub', 'Autopilot commits every verified task when a project is its own repository — on the branch aria/autopilot, never on your base branch.',
       toggle('autopilot_git', 'Commit each task', 'local commits only'),
       toggle('github_access', 'GitHub', cfg.gh ? 'push the branch and keep a pull request open (gh CLI found)' : 'needs the gh CLI: install it, then run gh auth login'),
@@ -287,6 +307,7 @@ function render() {
         ['improve', 'keep improving until I stop her'], ['stop', 'write the report and stop']],
         'Either way the goal is audited against the requirements first.'),
       toggle('autopilot_refine', 'Review & refine', 'when the goal is met, read the whole codebase and refine it without changing what it does'),
+      toggle('autopilot_edits', 'Change files by edits', 'a task sends only the lines that change, not the whole file again — far less writing, and a file too long for the model\'s window can still be changed'),
       choice('autopilot_checks', 'Run the project\'s tests', [
         ['sandbox', 'after every code change, in a sandbox'],
         ['direct', 'after every code change, without a sandbox'],

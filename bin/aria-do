@@ -15,6 +15,9 @@ itself and hands everything below to this script:
                                  plan and who-does-what
   mylist [slug]                  what is on YOUR list — the work that takes
                                  a person
+  output [days] [slug]           how much the models wrote: by kind of call
+                                 and by agent, how much of it was
+                                 reasoning, how often a limit was met
   done <slug> <id>               tick an item on your list (undone unticks)
   adopt <repo|folder> "goal"     put an existing codebase under autopilot
   autopilot <slug> start|stop|status|run|steer "guidance"
@@ -249,6 +252,15 @@ def cmd_mylist(args):
                      if t.get("prepare") and not t.get("done") else ""))
     if not shown and not slug:
         print("nothing is waiting on your own lists")
+
+
+def cmd_output(args):
+    days = next((int(a) for a in args if a.isdigit()), 7)
+    name = next((a for a in args if not a.isdigit()), "")
+    slug = (eng.match_project(name) or name) if name else ""
+    print(eng.output_text(days, slug))
+    print(f"\nbrevity: {eng.config()['brevity']}  (aria settings set "
+          "brevity off|lite|full|ultra)")
 
 
 def cmd_done(args, done=True):

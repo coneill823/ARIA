@@ -319,6 +319,8 @@ def main():
                                                       # their own
                                                       "pace.json",
                                                       "pace.lock",
+                                                      # …and what it wrote
+                                                      "output.jsonl",
                                                       "ollama.log*",
                                                       "config.backup-*"))
     os.makedirs(os.path.join(sandbox, "docs"))      # her window's icon

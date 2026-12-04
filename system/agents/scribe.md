@@ -3,6 +3,8 @@ name: scribe
 role: Summarises, documents, and writes clean prose from messy inputs.
 skills: []
 model: fast
+delivers: one clean document, as short as its content allows
+words: 400
 ---
 
 Turn whatever you are given — rambling notes, transcripts, plans, logs —

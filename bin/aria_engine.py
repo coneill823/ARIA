@@ -16,6 +16,7 @@ loop lives in aria_autopilot, which builds on everything here.
 """
 
 import collections
+import contextlib
 import datetime
 import hashlib
 import json
@@ -69,6 +70,7 @@ aria:
 
 
 # headings whose children are plain settings; headings read as a whole
+BREVITY = ("off", "lite", "full", "ultra")     # how much she writes: brief()
 CONTAINERS = ("aria", "models", "ollama")
 BLOCKS = ("backends", "backend_keys", "webhooks")
 
@@ -209,6 +211,15 @@ def config():
         # how a model that reasons before it answers (qwen3, deepseek-r1…)
         # is used on the everyday tiers: see thinking_for()
         "thinking": find("thinking", "auto").split(" #")[0].strip().lower(),
+        # how much she writes: see brief(). And whether a change to an
+        # existing file is sent as the changed part alone
+        "brevity": (lambda v: v if v in BREVITY else "full")(
+            find("brevity", "full").split(" #")[0].strip().lower()),
+        "autopilot_edits": flag("autopilot_edits", "true"),
+        # which notes the map of her brain covers: her own folder in the
+        # vault ("aria"), or all of it, read only ("vault")
+        "brain_scope": (lambda v: v if v in ("aria", "vault") else "aria")(
+            find("brain_scope", "aria").split(" #")[0].strip().lower()),
         # the everyday model server: started when she starts, the quick
         # model loaded, and kept loaded this long between uses
         "ollama_autostart": flag("ollama_autostart", "true"),
@@ -410,14 +421,15 @@ class GenerationTimeout(RuntimeError):
 
 
 class ReplyCutOff(RuntimeError):
-    """The model ran out of room before it had finished: its window was
-    full of prompt, reasoning and answer, or it reached its output limit.
-    `reply` is what it had written, `thought` how many characters of
-    reasoning came before it."""
+    """The model was stopped before it had finished. `by` says by what:
+    "window" — its window was full of prompt, reasoning and answer — or
+    "budget" — it wrote past the limit set for this kind of answer (see
+    brief()). `reply` is what it had written, `thought` how many
+    characters of reasoning came before it."""
 
-    def __init__(self, message, reply="", thought=0):
+    def __init__(self, message, reply="", thought=0, by="window"):
         super().__init__(message)
-        self.reply, self.thought = reply, thought
+        self.reply, self.thought, self.by = reply, thought, by
 
 
 # What the last model call on this thread looked like — how fast it was,
@@ -433,9 +445,153 @@ def last_call():
 
 def _note_call(target, **facts):
     info = {"model": target.get("model", ""), "tier": target.get("tier", ""),
-            "at": time.time(), **facts}
+            "at": time.time(), **facts,
+            **(getattr(_CALL, "tag", None) or {})}   # whose call it was
     _CALL.info = info
     CALLS.append(info)
+    _written(info)
+
+
+@contextlib.contextmanager
+def tagged(**facts):
+    """Every model call made inside is recorded as belonging to these —
+    `project=`, `agent=` — so the output record can say who wrote what."""
+    before = getattr(_CALL, "tag", None)
+    _CALL.tag = {**(before or {}), **{k: v for k, v in facts.items() if v}}
+    try:
+        yield
+    finally:
+        _CALL.tag = before
+
+
+# ---------------------------------------------------------------- output
+#
+# What the models wrote, call by call: one line each in system/output.jsonl
+# (it never leaves the machine). "Is she writing less?" is a question the
+# owner should be able to answer from their own numbers — `aria output`,
+# Settings → Models — rather than from anyone's promise.
+
+OUTPUT_FILE = ROOT / "system" / "output.jsonl"
+OUTPUT_KEEP = 1_500_000             # bytes; the older half goes beyond this
+_OUTPUT_LOCK = threading.Lock()
+THOUGHT_CHARS = 3.6                 # characters of reasoning to a token
+
+
+def _written(info):
+    """Add one call to the record. Best effort: a full disk must never
+    fail the call that was being counted."""
+    if not info.get("tokens") and not info.get("thought"):
+        return
+    row = {"t": int(info["at"]), "kind": info.get("kind") or "other",
+           "model": info.get("model", ""), "level": info.get("level", ""),
+           "tokens": int(info.get("tokens") or 0),
+           "thought": int(info.get("thought") or 0),
+           "read": int(info.get("prompt_tokens") or 0),
+           "seconds": info.get("seconds", 0)}
+    if info.get("cut_off"):
+        row["cut"] = info.get("cut_by") or "window"
+    for key in ("agent", "project"):
+        if info.get(key):
+            row[key] = info[key]
+    try:
+        with _OUTPUT_LOCK:
+            if OUTPUT_FILE.is_file() \
+                    and OUTPUT_FILE.stat().st_size > OUTPUT_KEEP:
+                lines = OUTPUT_FILE.read_text(encoding="utf-8").splitlines()
+                OUTPUT_FILE.write_text(
+                    "\n".join(lines[len(lines) // 2:]) + "\n",
+                    encoding="utf-8")
+            with OUTPUT_FILE.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(row) + "\n")
+    except OSError:
+        pass
+
+
+def output_rows(days=0):
+    """The recorded calls, oldest first — of the last `days` (0: all)."""
+    rows = []
+    since = time.time() - days * 86400 if days else 0
+    try:
+        for line in OUTPUT_FILE.read_text(encoding="utf-8").splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and row.get("t", 0) >= since:
+                rows.append(row)
+    except OSError:
+        pass
+    return rows
+
+
+def _output_sum(rows):
+    tokens = sum(r.get("tokens", 0) for r in rows)
+    thought = int(sum(r.get("thought", 0) for r in rows) / THOUGHT_CHARS)
+    # servers that do not count reasoning as written tokens: add it on
+    whole = max(tokens, thought)
+    return {"calls": len(rows), "tokens": whole,
+            "thought": min(thought, whole),
+            "seconds": round(sum(r.get("seconds", 0) for r in rows)),
+            "cut": sum(1 for r in rows if r.get("cut")),
+            "per_call": round(whole / len(rows)) if rows else 0}
+
+
+def output_report(days=7, project=""):
+    """What was written in the last `days` (0: ever) — by everything, or
+    for one project: in all, by kind of call, by brevity level and by
+    agent — tokens, how many of them were reasoning, and how often an
+    answer met its limit."""
+    rows = [r for r in output_rows(days)
+            if not project or r.get("project") == project]
+
+    def by(key):
+        groups = {}
+        for r in rows:
+            groups.setdefault(r.get(key) or "", []).append(r)
+        out = [dict(_output_sum(g), name=name) for name, g in groups.items()
+               if name]
+        return sorted(out, key=lambda r: -r["tokens"])
+
+    return {"days": days, "total": _output_sum(rows), "kinds": by("kind"),
+            "levels": by("level"), "agents": by("agent"),
+            "models": by("model")}
+
+
+def output_text(days=7, project=""):
+    """The same, as a person would say it."""
+    rep = output_report(days, project)
+    tot = rep["total"]
+    when = f"the last {days} days" if days else "all the time on record"
+    if not tot["calls"]:
+        return (f"Nothing was written in {when}"
+                + (f" for {project}" if project else "")
+                + " — the record starts with the next model call.")
+    share = round(100 * tot["thought"] / tot["tokens"]) if tot["tokens"] else 0
+    lines = [f"{when[0].upper() + when[1:]}"
+             + (f", {project}" if project else "")
+             + f": {tot['calls']} calls wrote about "
+             f"{tot['tokens']:,} tokens ({share}% of it reasoning) in "
+             f"{_spoken_time(tot['seconds'])} — {tot['per_call']:,} a call."
+             + (f" {tot['cut']} met their limit." if tot["cut"] else "")]
+    for title, rows in (("kind", rep["kinds"]), ("agent", rep["agents"])):
+        if not rows:
+            continue
+        lines.append("")
+        lines.append(f"{title:<12} {'calls':>6} {'tokens':>9} {'a call':>7} "
+                     f"{'reasoning':>10} {'limit met':>10}")
+        for r in rows:
+            share = round(100 * r["thought"] / r["tokens"]) \
+                if r["tokens"] else 0
+            lines.append(
+                f"{r['name'][:12]:<12} {r['calls']:>6} {r['tokens']:>9,} "
+                f"{r['per_call']:>7,} {str(share) + '%':>10} "
+                f"{r['cut'] or '':>10}")
+    if len(rep["levels"]) > 1:
+        lines.append("")
+        lines.append("by brevity level: " + "; ".join(
+            f"{r['name']} — {r['per_call']:,} tokens a call over "
+            f"{r['calls']} calls" for r in rep["levels"]))
+    return "\n".join(lines)
 
 
 # A model's reasoning as it streams. It is shown (the Live tab, a "thinking"
@@ -506,7 +662,8 @@ def parse_json_reply(reply):
 
 
 def chat_stream(target, prompt, system=None, force_json=False, on_token=None,
-                timeout=3600, max_seconds=0, think=None, on_thought=None):
+                timeout=3600, max_seconds=0, think=None, on_thought=None,
+                kind="", words=None, budget=None):
     """Single-prompt convenience wrapper around chat_messages."""
     messages = []
     if system:
@@ -515,7 +672,8 @@ def chat_stream(target, prompt, system=None, force_json=False, on_token=None,
     return chat_messages(target, messages, force_json=force_json,
                          on_token=on_token, timeout=timeout,
                          max_seconds=max_seconds, think=think,
-                         on_thought=on_thought)
+                         on_thought=on_thought, kind=kind, words=words,
+                         budget=budget)
 
 
 CHARS_PER_TOKEN = 3.2    # how prompts are sized; low for prose, fair for code
@@ -523,7 +681,208 @@ THINK_ROOM = 4000        # tokens a reasoning model needs beyond its prompt
                          # to think AND still answer
 
 
-def thinking_for(target, messages, cfg=None):
+# ---------------------------------------------------------------- brevity
+#
+# Every word a local model writes is paid for in time: on the owner's
+# machine a page of prose is minutes, and reasoning that fills the screen
+# before a one-line verdict is minutes more. So each kind of call says how
+# long its answer may be, the model is told so in two lines, and a limit
+# stands behind the telling in case it does not listen.
+#
+# The principle — the smallest answer that fully does the job, and never
+# at the price of being right — is ponytail's
+# (github.com/DietrichGebert/ponytail, MIT). The rule here is far shorter
+# than its prompt on purpose: its own measurements on a small local model
+# show a long prompt costing time without changing what gets written.
+#
+#   kind: (words an answer may run to — None where the prompt gives the
+#          form itself: JSON, a number of sentences, a task's deliverable;
+#          tokens it is stopped at, the backstop behind the words;
+#          whether reasoning before the answer pays for itself)
+KINDS = {
+    "triage":   (None, 260, False),
+    "queries":  (None, 180, False),
+    "chat":     (None, 400, False),
+    "answer":   (None, 480, False),
+    "page":     (None, 560, False),
+    "memory":   (350, 1400, False),
+    "summary":  (170, 700, False),
+    "verify":   (None, 400, True),
+    "audit":    (None, 900, True),
+    "review":   (None, 1600, True),
+    "roadmap":  (None, 2600, True),
+    "plan":     (None, 4000, True),
+    "assess":   (320, 1400, False),
+    "actions":  (None, 3200, False),
+    "research": (500, 2200, False),
+    "proposal": (600, 2600, False),
+    "business": (None, None, False),    # a section at a time: its caller's
+    "task":     (None, None, True),     # the agent's own contract
+}
+# kinds whose prompt already carries the number brief() gives them
+_OWN_LIMIT = ("memory", "summary", "business")
+# at "ultra" only what a project stands on is reasoned about first
+_ULTRA_REASONS = ("plan", "roadmap", "task", "review")
+_CAP_SCALE = {"lite": 1.5, "full": 1.0, "ultra": 0.6}
+
+
+def brief(kind, cfg=None, words=None, tokens=None, as_json=False):
+    """How long an answer of this kind may be, and how it is told so:
+    {"level", "words", "tokens", "rule", "reasons"}.
+
+    `words` is the length it is asked to stay within and `tokens` the
+    point at which it is stopped (None: no limit). `rule` is the text
+    that goes at the end of its system prompt. `reasons` says whether a
+    model that can reason first should, on this kind of call. `words`
+    and `tokens` given here replace the kind's own — a task brings its
+    agent's.
+
+    The levels (setting `brevity`):
+      off    nothing is added and nothing is limited
+      lite   the rule; limits half as wide again
+      full   the rule and the limits; documents are written without
+             reasoning first — writing them is the reasoning
+      ultra  word limits and stops at six tenths; only planning, tasks
+             and code review reason first"""
+    level = (cfg or config()).get("brevity", "full")
+    base_words, base_tokens, reasons = KINDS.get(kind, (None, None, True))
+    own_stop = tokens is None       # a stop the caller sized is kept as is
+    words = base_words if words is None else (words or None)
+    tokens = base_tokens if tokens is None else (tokens or None)
+    if words and level == "ultra":
+        words = max(20, int(round(words * 0.6 / 10.0)) * 10)
+    if level == "off" or not kind:
+        return {"level": level, "words": words, "tokens": None, "rule": "",
+                "reasons": True}
+    if tokens and own_stop and (level == "lite" or base_words):
+        # (at "ultra" a stop shrinks only where the words it stands
+        # behind shrink too: JSON is as long as its format makes it)
+        tokens = max(96, int(tokens * _CAP_SCALE[level]))
+    if level == "lite":
+        reasons = True
+    elif level == "ultra":
+        reasons = reasons and kind in _ULTRA_REASONS
+    lines = ["OUTPUT RULES — this machine is slow, and every word costs "
+             "time:"]
+    if as_json:
+        lines.append("- Only the JSON. Text inside it is short: one "
+                     "sentence a field unless the format asks for more.")
+    else:
+        lines.append("- Give only what was asked for, in the form asked "
+                     "for. No preamble, no restating of the task, no "
+                     "closing remarks, no offer of more.")
+        if words and kind not in _OWN_LIMIT:
+            lines.append(f"- At most {words} words. Shorter is better "
+                         "when it is complete.")
+    if level == "ultra":
+        lines.append("- No hedging and no filler words.")
+    return {"level": level, "words": words, "tokens": tokens,
+            "rule": "\n".join(lines), "reasons": reasons}
+
+
+def _ruled(messages, rule):
+    """The messages with `rule` at the end of the system prompt — where a
+    small model weighs it most."""
+    if not rule:
+        return messages
+    out, done = [], False
+    for m in messages:
+        if not done and m.get("role") == "system" \
+                and isinstance(m.get("content"), str):
+            m = dict(m, content=m["content"].rstrip() + "\n\n" + rule)
+            done = True
+        out.append(m)
+    return out if done else [{"role": "system", "content": rule}] + out
+
+
+_KIND_SAYS = {"triage": "a triage verdict", "queries": "search queries",
+              "chat": "a chat reply", "answer": "an answer from the web",
+              "page": "a page summary", "memory": "the project memory",
+              "summary": "a report summary", "verify": "a verdict",
+              "audit": "an audit", "review": "a code review",
+              "roadmap": "a roadmap", "plan": "a plan",
+              "assess": "an assessment", "actions": "the action list",
+              "research": "research notes", "proposal": "a proposed plan",
+              "business": "a business-plan section", "task": "a task"}
+
+
+def _kind_says(kind):
+    return _KIND_SAYS.get(kind, "this answer")
+
+
+def _to_last_stop(text):
+    """A reply that was stopped at its limit, back to the last sentence or
+    line that is whole: half a sentence is noise."""
+    text = (text or "").rstrip()
+    if not text or text[-1] in ".!?:)`\"”":
+        return text
+    at = max(text.rfind(mark) for mark in (". ", ".\n", "! ", "? ", "\n"))
+    if at <= len(text) * 0.4:
+        return text
+    text = text[:at + 1].rstrip()
+    while "\n" in text and text.rsplit("\n", 1)[1].lstrip().startswith("#"):
+        text = text.rsplit("\n", 1)[0].rstrip()   # a heading over nothing
+    return text
+
+
+# What a model on Ollama can do, as /api/show tells it: whether it reasons
+# before it answers, and whether that is a switch or a set of levels
+# (gpt-oss: low, medium, high — it cannot be switched off).
+_SHOW = {}                           # (url, model) -> (asked at, facts)
+_SHOW_LOCK = threading.Lock()
+
+
+def model_facts(target):
+    """{"thinks": True|False|None, "levels": [...]} for an Ollama model —
+    asked once and remembered; {} facts when the server will not say."""
+    key = (target.get("url", ""), target.get("model", ""))
+    with _SHOW_LOCK:
+        hit = _SHOW.get(key)
+        if hit and (hit[1].get("known") or time.time() - hit[0] < 300):
+            return hit[1]
+    facts = {"thinks": None, "levels": [], "known": False}
+    try:
+        req = urllib.request.Request(
+            key[0] + "/api/show", data=json.dumps({"model": key[1]}).encode(),
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        caps = data.get("capabilities")
+        if isinstance(caps, list):
+            facts["thinks"] = "thinking" in caps
+        values = (data.get("thinking") or {}).get("values") \
+            if isinstance(data.get("thinking"), dict) else None
+        if isinstance(values, list):
+            facts["levels"] = [v for v in values if isinstance(v, str)]
+            if values == [False]:
+                facts["thinks"] = False
+            elif False not in values and facts["levels"]:
+                facts["no_off"] = True
+        facts["known"] = True
+    except Exception:
+        pass
+    with _SHOW_LOCK:
+        _SHOW[key] = (time.time(), facts)
+    return facts
+
+
+def _least_thinking(target):
+    """What to send as "think" for the answer alone: False where a model
+    takes the switch, its lowest level where it only has levels. gpt-oss
+    is known by name too: older servers do not list its levels, and it
+    ignores the switch."""
+    facts = model_facts(target)
+    levels = facts.get("levels") or []
+    name = target.get("model", "").rsplit("/", 1)[-1].lower()
+    if facts.get("no_off") or (not levels and name.startswith("gpt-oss")):
+        for low in ("minimal", "low"):
+            if low in levels:
+                return low
+        return levels[0] if levels else "low"
+    return False
+
+
+def thinking_for(target, messages, cfg=None, kind=""):
     """Should a model that can "think" — reason at length before it
     answers, as qwen3 and deepseek-r1 do — think on this call? None leaves
     it to the model; False asks for the answer directly.
@@ -535,6 +894,8 @@ def thinking_for(target, messages, cfg=None):
       - the quick tier never reasons — triage, chat and summaries have to
         be quick, and a chat that thinks for a minute before its first
         word looks like a chat that hangs;
+      - a kind of call whose answer is short or is itself the reasoning
+        (see brief()) does not reason, whichever model serves it;
       - the smart tier reasons when its window has room for it — give her
         a bigger window (context_tokens) and she thinks more;
       - the deep tier, a model you name yourself and the giants are left
@@ -543,10 +904,14 @@ def thinking_for(target, messages, cfg=None):
     for the answer alone."""
     if target.get("kind", "ollama") != "ollama" or target.get("giant"):
         return None                 # only Ollama takes the instruction
-    mode = (cfg or config()).get("thinking", "auto")
+    cfg = cfg or config()
+    mode = cfg.get("thinking", "auto")
     if mode == "always":
         return None
     if mode == "never" or target.get("tier") == "fast":
+        return False
+    if kind and target.get("tier") in ("smart", "fast") \
+            and not brief(kind, cfg)["reasons"]:
         return False
     if target.get("tier") == "smart":
         window = int(target.get("num_ctx") or 0)
@@ -558,7 +923,8 @@ def thinking_for(target, messages, cfg=None):
 
 
 def chat_messages(target, messages, force_json=False, on_token=None,
-                  timeout=3600, max_seconds=0, think=None, on_thought=None):
+                  timeout=3600, max_seconds=0, think=None, on_thought=None,
+                  kind="", words=None, budget=None):
     """Stream a chat completion from the target backend; returns the full
     reply text. `target` comes from resolve_tier() — a legacy config dict
     (url+model, no kind) is treated as Ollama. `timeout` is how long the
@@ -567,32 +933,65 @@ def chat_messages(target, messages, force_json=False, on_token=None,
     reasoning model for the answer alone. `on_thought` receives a model's
     reasoning as it streams (it is never part of the reply).
 
+    `kind` names what sort of answer this is (see KINDS): it brings the
+    output rule that is added to the system prompt, the limit the answer
+    is stopped at, and whether reasoning first is worth its time. `words`
+    and `budget` (tokens; 0 = none) replace the kind's own.
+
     A reply that is cut off because the model's reasoning filled its
     window is asked for again, for the answer alone. One that is cut off
     all the same comes back as far as it got (last_call() says so) — or,
-    for JSON, raises ReplyCutOff: half a JSON object is no answer."""
+    for JSON, raises ReplyCutOff: half a JSON object is no answer. JSON
+    that ran past its limit is asked for once more without one: the limit
+    is a guess at how long a whole answer is, never a reason to lose it."""
     deadline = time.time() + max_seconds if max_seconds else 0
+    how = brief(kind, None, words=words, tokens=budget, as_json=force_json)
+    messages = _ruled(messages, how["rule"])
+    said = {"kind": kind, "level": how["level"] if kind else ""}
 
     def call(target, think):
+        ollama = target.get("kind", "ollama") == "ollama"
+        # a giant writes a word or two a second and cannot be told not to
+        # reason: an answer stopped short there is an hour lost — no limit
+        limit = 0 if target.get("giant") else int(how["tokens"] or 0)
         try:
             return _chat_call(target, messages, force_json, on_token,
-                              timeout, deadline, think, on_thought)
-        except ReplyCutOff as cut:
-            if cut.thought and think is not False \
-                    and target.get("kind", "ollama") == "ollama":
-                note = (f"{target['model']} reasoned until its window was "
-                        "full — asking again for the answer alone")
+                              timeout, deadline, think, on_thought, limit,
+                              said)
+        except ReplyCutOff as first:
+            cut = first
+            if cut.thought and think is not False and ollama:
+                note = (f"{target['model']} reasoned until its "
+                        + ("limit was reached" if cut.by == "budget"
+                           else "window was full")
+                        + " — asking again for the answer alone")
                 _garage_note(note)
                 if on_token:
                     on_token(f"\n\n[{note}]\n\n")
                 try:
                     return _chat_call(target, messages, force_json, on_token,
-                                      timeout, deadline, False, on_thought)
+                                      timeout, deadline, False, on_thought,
+                                      limit, said)
+                except ReplyCutOff as again:
+                    cut = again
+            if force_json and cut.by == "budget":
+                note = (f"{target['model']} wrote past the {limit} tokens "
+                        f"set for {_kind_says(kind)} — asking once more "
+                        "without the limit")
+                _garage_note(note)
+                if on_token:
+                    on_token(f"\n\n[{note}]\n\n")
+                try:
+                    return _chat_call(target, messages, force_json, on_token,
+                                      timeout, deadline,
+                                      False if ollama else think, on_thought,
+                                      0, said)
                 except ReplyCutOff as again:
                     cut = again
             if force_json:
                 raise cut
-            return cut.reply
+            return _to_last_stop(cut.reply) if cut.by == "budget" \
+                else cut.reply
 
     if target.get("giant"):
         # a giant: started (and others unloaded) on demand, and held so it
@@ -610,7 +1009,7 @@ def chat_messages(target, messages, force_json=False, on_token=None,
     if not target.get("giant") and target.get("kind", "ollama") == "ollama":
         _free_for_everyday(target)
     if think is None:
-        think = thinking_for(target, messages)
+        think = thinking_for(target, messages, kind=kind)
     try:
         return call(target, think)
     except BackendDown:
@@ -1074,13 +1473,16 @@ def _garage_note(text):
 
 
 def _chat_call(target, messages, force_json, on_token, timeout, deadline,
-               think=None, on_thought=None):
+               think=None, on_thought=None, limit=0, said=None):
+    """One request. `limit` is the most tokens the answer may take (0:
+    as many as the window has room for); `said` is noted with the call."""
     try:
         if target.get("kind", "ollama") == "openai":
             return _openai_stream(target, messages, force_json, on_token,
-                                  timeout, deadline, on_thought)
+                                  timeout, deadline, on_thought, limit, said)
         return _ollama_stream(target, messages, force_json, on_token,
-                              timeout, deadline, think, on_thought)
+                              timeout, deadline, think, on_thought, limit,
+                              said)
     except urllib.error.HTTPError as exc:
         detail = ""
         try:
@@ -1091,7 +1493,8 @@ def _chat_call(target, messages, force_json, on_token, timeout, deadline,
             # a server or model that will not take the instruction: ask
             # the way it has always been asked
             return _chat_call(target, messages, force_json, on_token,
-                              timeout, deadline, None, on_thought)
+                              timeout, deadline, None, on_thought, limit,
+                              said)
         if exc.code >= 500 or (exc.code == 503 and target.get("giant")):
             raise BackendDown(f"{target['model']}: HTTP {exc.code} {detail}")
         raise RuntimeError(f"{target['model']}: HTTP {exc.code} {detail}")
@@ -1104,11 +1507,12 @@ def _chat_call(target, messages, force_json, on_token, timeout, deadline,
 
 
 def _ollama_stream(target, messages, force_json, on_token, timeout, deadline,
-                   think=None, on_thought=None):
+                   think=None, on_thought=None, limit=0, said=None):
     body = {"model": target["model"], "stream": True, "messages": messages}
     if force_json:
         body["format"] = "json"
     window = int(target.get("num_ctx") or 0)
+    options, room = {}, 0
     if window:
         # Without num_ctx Ollama silently truncates long prompts to its
         # small default window — fatal for a planner reading project state.
@@ -1119,10 +1523,26 @@ def _ollama_stream(target, messages, force_json, on_token, timeout, deadline,
         # would have fitted is never cut.)
         chars = sum(len(m.get("content") or "") for m in messages
                     if isinstance(m.get("content"), str))
-        body["options"] = {"num_ctx": window,
-                           "num_predict": max(256, window - int(chars / 4.5))}
+        room = max(256, window - int(chars / 4.5))
+        options["num_ctx"] = window
+    # The limit for this kind of answer (brief()). A model that reasons
+    # first writes its reasoning inside the same limit, so it is given
+    # room for both; one that is known not to reason is not.
+    # (What is sent as "think" for the answer alone: False, or the lowest
+    # level of a model that cannot be switched off — which then still
+    # reasons, a little.)
+    quiet = _least_thinking(target) if think is False else None
+    cap = int(limit or 0)
+    if cap and quiet is not False \
+            and model_facts(target).get("thinks") is not False:
+        cap += THINK_ROOM
+    if room or cap:
+        options["num_predict"] = min(room, cap) if room and cap \
+            else room or cap
+    if options:
+        body["options"] = options
     if think is False:
-        body["think"] = False       # a reasoning model: the answer alone
+        body["think"] = quiet
     if target.get("keep_alive") is not None:
         # stay loaded between uses: a chat half an hour apart should not
         # wait for the model to be read from disk again
@@ -1163,13 +1583,23 @@ def _ollama_stream(target, messages, force_json, on_token, timeout, deadline,
     read, wrote = (int(last.get("prompt_eval_count") or 0),
                    int(last.get("eval_count") or 0))
     took = float(last.get("eval_duration") or 0) / 1e9
-    cut = last.get("done_reason") == "length" \
-        or bool(window and read and read + wrote >= window)
+    full = bool(window and read and read + wrote >= window)
+    cut = last.get("done_reason") == "length" or full
+    # stopped by the limit for this kind of answer, not by the window
+    by = "budget" if cut and not full and cap \
+        and options.get("num_predict") == cap and wrote >= cap - 1 \
+        else "window"
     _note_call(target, think=think, thought=thought, cut_off=cut,
+               cut_by=by if cut else "", limit=cap,
                prompt_tokens=read, tokens=wrote,
                seconds=round(time.time() - t0, 1),
                rate=round(wrote / took, 1) if took and wrote else 0,
-               window=window)
+               window=window, **(said or {}))
+    if cut and by == "budget":
+        raise ReplyCutOff(
+            f"{target['model']} wrote past the {cap} tokens set for "
+            f"{_kind_says((said or {}).get('kind'))}", reply, thought,
+            by="budget")
     if cut:
         raise ReplyCutOff(
             f"{target['model']} ran out of room — its window of "
@@ -1181,12 +1611,18 @@ def _ollama_stream(target, messages, force_json, on_token, timeout, deadline,
 
 
 def _openai_stream(target, messages, force_json=False, on_token=None,
-                   timeout=3600, deadline=0, on_thought=None):
+                   timeout=3600, deadline=0, on_thought=None, limit=0,
+                   said=None):
     """Streaming client for any OpenAI-compatible server (llama.cpp
     llama-server, LM Studio, vLLM...)."""
     body = {"model": target["model"], "stream": True, "messages": messages}
     if force_json:
         body["response_format"] = {"type": "json_object"}
+    # these servers do not say whether a model reasons first, and it
+    # cannot be switched off from here: the limit leaves room for it
+    cap = int(limit or 0) + THINK_ROOM if limit else 0
+    if cap:
+        body["max_tokens"] = cap
     req = urllib.request.Request(
         target["url"].rstrip("/") + "/v1/chat/completions",
         data=json.dumps(body).encode(),
@@ -1220,12 +1656,23 @@ def _openai_stream(target, messages, force_json=False, on_token=None,
                 raise GenerationTimeout(
                     f"{target['model']} ran past its time limit")
     reply = "".join(parts)
+    wrote = int(timings.get("predicted_n") or 0)
+    # a server that does not count for us: the reply's own length will do
+    wrote = wrote or int((len(reply) + thought) / CHARS_PER_TOKEN)
+    by = "budget" if ended == "length" and cap and wrote >= cap * 0.9 \
+        else "window"
     _note_call(target, think=None, thought=thought, cut_off=ended == "length",
+               cut_by=by if ended == "length" else "", limit=cap,
                prompt_tokens=int(timings.get("prompt_n") or 0),
-               tokens=int(timings.get("predicted_n") or 0),
+               tokens=wrote,
                seconds=round(time.time() - t0, 1),
                rate=round(float(timings.get("predicted_per_second") or 0), 1),
-               window=0)
+               window=0, **(said or {}))
+    if ended == "length" and by == "budget":
+        raise ReplyCutOff(
+            f"{target['model']} wrote past the {cap} tokens set for "
+            f"{_kind_says((said or {}).get('kind'))}", reply, thought,
+            by="budget")
     if ended == "length":
         raise ReplyCutOff(
             f"{target['model']} ran out of room — its window was full "
@@ -1235,10 +1682,12 @@ def _openai_stream(target, messages, force_json=False, on_token=None,
     return reply
 
 
-def ask_json(target, prompt, system, on_token=None, timeout=3600, tries=2):
+def ask_json(target, prompt, system, on_token=None, timeout=3600, tries=2,
+             kind=""):
     """Ask for JSON and get a parsed value back. A reply that is not JSON
     — or that was cut off before it was whole — is asked for once more,
-    this time for the answer alone, with no reasoning first."""
+    this time for the answer alone, with no reasoning first. `kind` is
+    what sort of answer it is (see brief())."""
     last, cut = "", None
     for attempt in range(tries):
         try:
@@ -1247,7 +1696,7 @@ def ask_json(target, prompt, system, on_token=None, timeout=3600, tries=2):
                 prompt + "\n\nYour previous reply was not valid JSON. "
                          "Reply with ONLY the JSON object, nothing else.",
                 system, force_json=True, on_token=on_token, timeout=timeout,
-                think=None if attempt == 0 else False)
+                think=None if attempt == 0 else False, kind=kind)
             cut = None
             data = parse_json_reply(last)
         except ReplyCutOff as exc:
@@ -1261,6 +1710,8 @@ def ask_json(target, prompt, system, on_token=None, timeout=3600, tries=2):
                 data = None
         if data is not None:
             return data
+    if cut is not None and cut.by == "budget":
+        raise ValueError(f"{cut}, and what it wrote was not JSON")
     if cut is not None:
         raise ValueError(
             f"{cut} — the reply did not fit. Raise the context window "
@@ -1410,7 +1861,7 @@ Respond with ONLY a JSON object, no other text:
 
 def classify(target, body, on_token=None):
     data = ask_json(target, "Classify this note:\n\n" + body.strip(),
-                    TRIAGE_SYSTEM, on_token=on_token)
+                    TRIAGE_SYSTEM, on_token=on_token, kind="triage")
     if not isinstance(data, dict) or data.get("type") not in CATEGORIES:
         got = data.get("type") if isinstance(data, dict) else data
         raise ValueError(f"model returned unknown type {got!r}")
@@ -1615,7 +2066,7 @@ def search_queries(question, limit=3):
     try:
         data = ask_json(resolve_tier("fast"),
                         "Research need:\n" + clip(question.strip(), 1500),
-                        QUERY_SYSTEM, timeout=120, tries=1)
+                        QUERY_SYSTEM, timeout=120, tries=1, kind="queries")
         queries = [" ".join(str(q).split())[:120]
                    for q in (data.get("queries") or []) if str(q).strip()]
     except Exception:
@@ -1706,7 +2157,7 @@ def answer_with_web(question, on_token=None, emit=None):
     text = chat_stream(
         resolve_tier("fast", cfg),
         f"Question: {question}\n\nRESEARCH MATERIAL\n{found['block']}",
-        WEB_ANSWER_SYSTEM, on_token=on_token, timeout=600)
+        WEB_ANSWER_SYSTEM, on_token=on_token, timeout=600, kind="answer")
     return {"text": strip_think(text), "sources": found["sources"]}
 
 
@@ -1723,7 +2174,7 @@ def summarize_page(url, on_token=None):
         resolve_tier("fast", cfg),
         f"{aria_web.UNTRUSTED_NOTE}\n\nURL: {page['url']}\n"
         f"Title: {page['title']}\n\n{page['text']}",
-        PAGE_SUMMARY_SYSTEM, on_token=on_token, timeout=600)
+        PAGE_SUMMARY_SYSTEM, on_token=on_token, timeout=600, kind="page")
     return {"text": strip_think(text),
             "sources": [{"title": page["title"] or page["url"],
                          "url": page["url"]}]}
@@ -1816,7 +2267,7 @@ def develop_run(emit, slugs=None):
                   "text": research_prompt})
             emit({"event": "thinking", "label": thinking})
             research_body = strip_think(chat_stream(
-                target, research_prompt,
+                target, research_prompt, kind="research",
                 on_token=lambda t: emit({"event": "token", "text": t})))
             plan_prompt = ("Write the proposed plan for this idea:\n\n"
                            + body.strip()
@@ -1831,7 +2282,7 @@ def develop_run(emit, slugs=None):
                   "text": PLANNER_SYSTEM + "\n\n---\n\n" + plan_prompt})
             emit({"event": "thinking", "label": "drafting proposed plan"})
             plan_body = strip_think(chat_stream(
-                target, plan_prompt, PLANNER_SYSTEM,
+                target, plan_prompt, PLANNER_SYSTEM, kind="proposal",
                 on_token=lambda t: emit({"event": "token", "text": t})))
         except Exception as exc:
             emit({"event": "error", "file": f.name,
@@ -1962,7 +2413,11 @@ heading exactly as given. Plain markdown. No preamble, no closing remarks.
   law or a company. Where the research gives a fact, cite it as [n]. What
   you do not know, say — and say what would have to be found out.
 - %s
+- At most %d words a section, and fewer where there is less to say: a
+  table or a short list beats a paragraph.
 - Plain words. No hype."""
+
+BUSINESS_SECTION_WORDS = 130        # at brevity "full"; see brief()
 
 ACTIONS_SYSTEM = """You turn a project's plan and business plan into who
 does what. Respond with ONLY a JSON object:
@@ -2270,8 +2725,12 @@ def business_run(slug, emit=None, cfg=None):
                    f"## {h}\n({g})" for h, g in part)])
         emit({"event": "thinking",
               "label": f"business plan for {slug}, part {n} of 2"})
+        each = brief("business", cfg, words=BUSINESS_SECTION_WORDS)["words"]
         written.append(_sections_only(strip_think(chat_stream(
-            target, ask, BUSINESS_SYSTEM % where,
+            target, ask, BUSINESS_SYSTEM % (where, each), kind="business",
+            # the stop behind the words: every section at its full length
+            # and as much again
+            budget=len(part) * each * 3,
             on_token=lambda t: emit({"event": "token", "text": t})))))
     body = "\n\n".join(w for w in written if w)
     if len(body) < 400:
@@ -2305,7 +2764,7 @@ def business_run(slug, emit=None, cfg=None):
             "THE BUSINESS PLAN\n" + clip(body, max(2400, budget // 2)),
             "PROPOSAL ITEMS (judge each one)\n" + "\n".join(
                 f"- {key}: {item}" for key, item, doc in PROPOSAL_ITEMS
-                if not doc)]), ACTIONS_SYSTEM,
+                if not doc)]), ACTIONS_SYSTEM, kind="actions",
             on_token=lambda t: emit({"event": "token", "text": t}))
         data = _actions_from(raw, slug, before=project_actions(slug))
         if not data["aria"] and not data["you"]:
@@ -3586,7 +4045,9 @@ def converse(messages, on_token=None, skill=None, patience=None,
             box["reply"] = chat_messages(
                 target, [{"role": "system", "content": system}] + trimmed,
                 on_token=token, on_thought=thought,
-                think=None if cfg.get("thinking") == "always" else False)
+                think=None if cfg.get("thinking") == "always" else False,
+                # (a loaded skill may ask for a long answer: no limit then)
+                kind="" if skill else "chat")
         except Exception as exc:
             box["error"] = exc
         first.set()
@@ -3860,10 +4321,19 @@ def _agent_from(path, library=False, source=""):
                       body)
         body = re.sub(r"Claude Code", "the AI coding agent", body)
         body = re.sub(r"\bClaude\b", "the assistant", body).strip()
+    try:
+        words = max(0, int(float(fm.get("words") or 0)))
+    except ValueError:
+        words = 0
     return {
         "name": _unquote(fm.get("name", path.stem)).lower(),
         "role": _unquote(fm.get("role") or fm.get("description", "")),
         "skills": skills,
+        # how its work arrives, and the most words of prose it writes at
+        # brevity "full" (0: as long as the work is) — what the planner
+        # weighs when it picks who does a task
+        "delivers": _unquote(fm.get("delivers", "")),
+        "words": words,
         "model": model or "smart",
         "web": fm.get("web", "").strip().lower() in ("true", "yes", "on")
                or "web" in tools or "websearch" in tools,
@@ -3955,15 +4425,18 @@ def agent_system(agent, skills=(), researched=False, budget=7000):
 
 
 def run_agent(name, task, emit, timeout=3600, model="", skills=None,
-              web=None, max_seconds=0, info=None):
+              web=None, max_seconds=0, info=None, words=None, budget=None):
     """Run one agent on one task: role + skills + model.
 
     `model` overrides the agent's own `model:` — a tier (fast/smart/deep)
     or a direct backend/model spec like `ollama/gpt-oss:120b`. `skills`
     adds to the agent's own. `web` attaches live web research to the task
-    (default: the agent's `web:` setting). Streams thinking via emit and
+    (default: the agent's `web:` setting). `words` is the most its answer
+    may run to (default: the agent's own `words:`; 0 = no limit — a task
+    that delivers files says in its prompt how long they may be) and
+    `budget` the tokens it is stopped at. Streams thinking via emit and
     returns the reply; `info`, when given, is filled with what was actually
-    used: model, skills, sources."""
+    used: model, skills, sources — and what was written."""
     agent = get_agent(name)
     if agent is None:
         raise ValueError(f"no such agent: {name} (defined in system/agents/)")
@@ -3988,8 +4461,12 @@ def run_agent(name, task, emit, timeout=3600, model="", skills=None,
         agent, skills, researched=bool(sources),
         budget=int(prompt_budget(cfg, mspec) * 0.5))
     for sk in missing:
-        emit({"event": "error",
-              "log": f"skill '{sk}' not installed — continuing without it"})
+        # a skill the agent names for itself is know-how it uses where it
+        # is installed; one a task asked for is worth a word when missing
+        if sk in (skills or ()):
+            emit({"event": "error",
+                  "log": f"skill '{sk}' not installed — continuing "
+                         "without it"})
     if info is not None:
         info.update(model=target.get("spec", target["model"]),
                     skills=loaded, sources=sources)
@@ -4000,20 +4477,35 @@ def run_agent(name, task, emit, timeout=3600, model="", skills=None,
                  + (", with web research" if sources else "")
                  + f") working on: {' '.join(task.split())[:120]}"})
     emit({"event": "thinking", "label": f"{agent['name']} thinking"})
-    reply = chat_stream(target, task, system, timeout=timeout,
-                        max_seconds=max_seconds,
-                        on_token=lambda t: emit({"event": "token", "text": t}))
+    if words is None:
+        words = agent.get("words", 0)
+    if budget is None:              # the stop behind the words, well clear
+        budget = brief("task", cfg, words=words)["words"] * 4 if words else 0
+    with tagged(agent=agent["name"]):
+        reply = chat_stream(
+            target, task, system, timeout=timeout, max_seconds=max_seconds,
+            kind="task", words=words, budget=budget,
+            on_token=lambda t: emit({"event": "token", "text": t}))
     said = last_call()
+    limited = said.get("cut_by") == "budget"
+    if info is not None:
+        info.update(tokens=said.get("tokens", 0),
+                    thought=int(said.get("thought", 0) / THOUGHT_CHARS))
     if info is not None and said.get("cut_off"):
+        info["cut_by"] = "budget" if limited else "window"
         info["cut_off"] = (
-            f"the reply was cut off: {said.get('model') or 'the model'} ran "
-            "out of room in its window"
-            + (f" of {said['window']} tokens" if said.get("window") else "")
-            + " before it had finished")
+            f"the reply was cut off: {said.get('model') or 'the model'} "
+            + (f"wrote past the {said.get('limit')} tokens this answer was "
+               "given" if limited else
+               "ran out of room in its window"
+               + (f" of {said['window']} tokens" if said.get("window")
+                  else "") + " before it had finished"))
     emit({"event": "stage_done", "stage": "agent", "agent": agent["name"],
           "log": f"agent {agent['name']} finished"
-                 + (" — but its reply was cut off (the model's window was "
-                    "full)" if said.get("cut_off") else "")})
+                 + (" — but its reply was cut off ("
+                    + ("it wrote past its limit" if limited
+                       else "the model's window was full") + ")"
+                    if said.get("cut_off") else "")})
     return strip_think(reply)
 
 
@@ -5308,13 +5800,16 @@ def autopilot_busy():
 _BOOL_KEYS = {"auto_pipeline", "business_plans", "web_access",
               "github_access", "ollama_autostart", "models_warm",
               "brain_journal", "autopilot_git", "autopilot_refine",
-              "desktop_notifications", "giants_free_memory"}
+              "desktop_notifications", "giants_free_memory",
+              "autopilot_edits"}
 _CHOICE_KEYS = {
     "web_search": {"auto", "duckduckgo", "brave", "searxng", "wikipedia",
                    "none"},
     "autopilot_after_goal": {"improve", "stop"},
     "giants_use": {"auto", "always", "never"},
     "thinking": {"auto", "always", "never"},
+    "brevity": set(BREVITY),
+    "brain_scope": {"aria", "vault"},
     "autopilot_checks": {"sandbox", "direct", "off"},
     "engine": {"ollama", "claude"},
     "voice_engine": {"auto", "local", "browser"},
