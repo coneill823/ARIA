@@ -35,6 +35,11 @@ what would help most next, in rough order of value for effort.
 | **The work only you can do, forgotten** | Your part has a list of its own — in the app, in `aria mylist`, by voice — that she surfaces and prepares for, and never ticks |
 | **Not being able to see what she did** | Her last forty outputs are kept in full and can be paged through; every verified change keeps the file as it was, so any change can be read as before and after |
 | **A question that waits behind the work** | Progress, what needs you and status are answered from her records without a model; anything else gets a reply in bounded time — if the model is busy she says so, and where things stand |
+| **A page where a line would do** | On a model that does not fit on the graphics card every page is minutes. Every call says what kind of answer it wants, and the kind brings a two-line rule, a length and a stop; short answers and whole documents are asked for without reasoning first; every task has a size, and every agent says how its work arrives, so the planner can pick the one that writes less |
+| **Rewriting a file to change four lines** | A file that exists is changed by search-and-replace blocks, applied mechanically; one that does not apply rejects the attempt with the reason and the nearest line; a file seen only in part can no longer be written back whole |
+| **Not knowing where the time went** | What every call wrote is on record — by kind of call, by agent, by project (`aria output`, the Team tab) — so a setting is judged by a week's numbers, not by feel |
+| **A team you cannot change** | Who does a task, on which model, at what size and with which skills is yours to change until the task starts, and she leaves it as you set it |
+| **Notes written and never read again** | The vault is read back as a map — links, tags, and the connections nobody wrote down, marked as such. She answers from it, and what bears on a question or a new idea is put in front of the model with the note's name on it |
 | **Unreadable history** | A structured change record, and a final report built from it — complete however long the run |
 | **Being unsteerable** | Guidance mid-run replans unstarted work without stopping anything |
 | **A hung generation** | Fast and smart tiers are abandoned after a silent spell and retried |
@@ -54,46 +59,55 @@ what would help most next, in rough order of value for effort.
 3. **Have the critic attack the plan before it is executed.** One extra
    call per batch that catches missing steps and bad task boundaries while
    they are still cheap to fix.
-4. **Edits as patches, not whole files.** Rewriting a 600-line file to
-   change four lines wastes the context and invites regressions. A
-   search-and-replace block format, applied and verified mechanically,
-   makes large files safe to touch.
-5. **Let agents look things up.** A small read-only tool loop — list,
+4. **Let agents look things up.** A small read-only tool loop — list,
    read, search within the project — so an agent can fetch the file it
    realises it needs instead of relying on what the planner packed.
-6. **A morning digest, and a nudge on your phone.** A desktop
+5. **A morning digest, and a nudge on your phone.** A desktop
    notification and the webhook already fire when a run ends or a task
    needs you, and an Echo answers when you ask it how things stand.
    Next: a daily summary of what happened overnight, a push when she has
    waited an hour on the model server, and the Echo speaking first
    (Amazon's proactive events).
-7. **Trace every milestone to a requirement.** Each task names its
+6. **Trace every milestone to a requirement.** Each task names its
    milestone today. Next, each milestone names the requirements it
    covers; the audit then reports coverage per requirement instead of an
    overall verdict, and orphan work stands out.
-8. **Memory across projects.** Lessons that keep recurring ("this model
+7. **Memory across projects.** Lessons that keep recurring ("this model
    writes better tests when shown one first", "you prefer SQLite")
    promoted to a store every planner reads.
-9. **Parallel lanes.** Independent tasks on different backends at once —
+8. **Parallel lanes.** Independent tasks on different backends at once —
    a coder model on one server while a deep model reasons on another. The
    dependency graph already says what can overlap.
-10. **A budget she can see.** Time per task is measured and shown now;
-    tokens per task, and a running total against the budget on the board,
-    would make an expensive dead end visible while it is happening.
-11. **A fallback model per task.** A giant that cannot load falls back to
+9. **A budget she can see.** Time per task is measured and shown, and
+   what every call wrote is counted (the Team tab, `aria output`). Next:
+   a running total against the run's budget on the board itself, and a
+   budget in tokens beside the ones in hours, batches and tasks — so an
+   expensive dead end is visible while it is happening.
+10. **A fallback model per task.** A giant that cannot load falls back to
     the smart tier already; the same for any assigned model that is gone
     or keeps timing out — drop a tier and say so, rather than failing.
-12. **A regression suite for the loop itself.** A handful of small fixed
+11. **A regression suite for the loop itself.** A handful of small fixed
     projects run against any new model, prompt or planner change, scored
     on first-attempt passes and audit gaps — so "is this model better at
     being A.R.I.A.?" has a number.
-13. **Resumable giant generations.** Persist partial output from very
+12. **Resumable giant generations.** Persist partial output from very
     large models so a restart continues instead of starting over.
-14. **Turn lessons into skills.** When the same lesson shows up in three
+13. **Turn lessons into skills.** When the same lesson shows up in three
     projects, draft a skill from it for you to approve — the loop
     improving its own toolbox.
-15. **Mind the machine.** Check VRAM, temperature and disk before starting
+14. **Mind the machine.** Check VRAM, temperature and disk before starting
     a heavy model; schedule the deep tier for the night.
+15. **Lengths learned from this machine.** The length each kind of answer
+    is asked for is one table for every model. The record of what each
+    model actually wrote (`system/output.jsonl`) is enough to set them
+    per model — the one that pads gets a tighter stop, the one that is
+    cut off twice gets a looser one — and to say which setting of *How
+    much she writes* paid for itself.
+16. **Recall by meaning.** The map connects notes that share their
+    distinctive words, and recall matches on words too, so two notes
+    that say the same thing differently stay apart. A small embedding
+    model on this machine would find them; the connection stays marked
+    as inferred, with how sure it is.
 
 ## For making projects — and businesses
 

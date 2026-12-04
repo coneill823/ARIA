@@ -221,9 +221,9 @@ A.R.I.A.:       Mission queued for the strategist — it runs in the background�
 
 - Queue from anywhere: chat ("mission/overnight/background <agent> to …"),
   CLI (`aria mission strategist "…"`), one at a time in queue order.
-- Watch them: the **Agents page** lists missions live (click one to read
-  its output), `aria missions` in a terminal, or just ask A.R.I.A. —
-  mission state is in her head.
+- Watch them: the **Pipeline page** lists missions in its last column
+  (click one to read its output), `aria missions` in a terminal, or just
+  ask A.R.I.A. — mission state is in her head.
 - Results persist in `pipeline/missions/<id>.md` under `## Output`.
 - Get pinged when one finishes: add a `mission-done` webhook —
   `bin/aria settings set webhooks.mission-done <url>` (n8n → phone

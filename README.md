@@ -122,6 +122,8 @@ bin/aria mylist [slug]               # your part: the work only you can do   (do
 bin/aria approve <slug>              # the human gate
 bin/aria autopilot <slug> start      # ...stop | status | steer "…" | run | refine
 bin/aria autopilot <slug> approve-task t5 "decision"   # ...or skip-task
+bin/aria autopilot <slug> team       # who works on it, what each wrote   (assign t5 agent=scribe size=small)
+bin/aria output                      # how much the models wrote, by kind of call   (output 7 <slug>)
 bin/aria open <slug> editor          # ...folder | terminal — on your desktop
 bin/aria run <slug>                  # how it is started (add a number to start it here)
 bin/aria check <slug>                # run its tests the way she does: sandboxed
@@ -131,6 +133,7 @@ bin/aria models start                # the model server up, the quick model load
 bin/aria adopt <repo|folder> "goal"  # put an existing codebase under autopilot
 bin/aria search "query"              # web search      (fetch <url> reads a page)
 bin/aria brain "text"                # a note in your Obsidian vault
+bin/aria graph                       # that vault as a map   (path A B | explain X | about TOPIC | export json|canvas)
 bin/aria github publish <slug>       # ...init | push | status
 bin/aria agent critic "..."          # run one agent   (mission = in the background)
 bin/aria skills list                 # the skills pack (convert / prompt too)
@@ -274,7 +277,7 @@ Without one she opens as a chromeless browser window, or a tab —
 ![A.R.I.A. — chat](docs/ui-shell.png)
 
 One window. The sidebar stays where it is — Chat, Projects, Pipeline,
-Agents, Settings — and switching is instant: nothing reloads, so a
+Brain, Settings — and switching is instant: nothing reloads, so a
 conversation or a run in flight carries on while you look elsewhere. Under
 the navigation it shows what she is **working on** right now, and at the
 bottom whether the model server is up and which of her reaches (web,
@@ -336,6 +339,17 @@ says where the project lives on your disk.
 - **Board** — To Do · Planning · In Progress · Reviewing · Done. Every
   card shows the agent, model and skills the plan gave it, and how long
   it took. Older finished work folds away; "Show earlier" brings it back.
+- **Team** — who works on this project. Every agent with tasks here: what
+  it is for, how its work arrives, how many of its tasks are done, and
+  what it wrote — tokens, tokens per finished task, time. A task that has
+  not started is yours to give to someone else: another agent, another
+  model, another size, other skills. What you set, she leaves as you set
+  it. The same from chat ("give t5 in larder to the scribe", "who is
+  working on larder"). Below: where all of the project's writing went, by
+  kind of answer, and who else could be given work.
+
+  ![Projects — team](docs/ui-team.png)
+
 - **Gantt** — the newest work at the top, in measured time: a finished
   bar is as long as the task took, and work not done yet is predicted
   from what this machine has measured — not from the planner's guess. The
@@ -427,30 +441,54 @@ attached verbatim ("drop the SMS part", "must run fully offline"): the
 current plan and research are kept as numbered versions, and the next plan
 treats your words as binding.
 
-### Agents — the team and the library
+### Brain — the map of your notes
 
-![Agents](docs/ui-agents.png)
+![Brain — the vault as a map](docs/ui-brain.png)
 
-Agents are markdown files in `system/agents/`: a **role**, the **skills**
-it loads, the **model** it runs on (a tier, or a specific model), and
-whether it gets live web research. Six ship by default — `planner`,
-`coder`, `researcher`, `critic`, `scribe`, `strategist` — and adding one
-is dropping another file in the folder.
+With an Obsidian vault set (`obsidian_vault`), the notes she keeps there
+are read back as a map: every note a point, every `[[link]]` a line, a
+tag joining the notes that carry it. Connections nobody wrote down — a
+note named without a link, two notes about the same thing — are drawn
+dashed and always called what they are: worked out. Building it takes no
+model call, and nothing is written into the vault.
 
-Below them is the **library**: specialists that arrive with the skill
-sources you install (ECC brings about seventy — language reviewers,
-build-fixers, architects, an SEO specialist…). Autopilot offers the
-planner the ones that fit each project. Run any agent by hand from this
-page, from chat ("ask the critic to…"), or queue it as a background
-**mission** that keeps running with every tab closed.
+- **The panel** has the numbers, the most connected notes, the groups of
+  notes that hang together, what ties one group to another, and the notes
+  with no link to or from them. The three largest groups have a colour of
+  their own; shape says what a thing is — a ring for a project's hub, a
+  diamond for a tag, a dashed outline for a note that is linked to but
+  not written yet.
+- **Click a note** for its text and what it is connected to, by the kind
+  of connection; shift-click a second for the way between the two. Find
+  by name, hide tags / unwritten notes / worked-out connections, and
+  choose between her own notes and your whole vault (she reads your
+  notes then; she never changes one).
+
+  ![Brain — a note and its connections](docs/ui-brain-note.png)
+
+- **She answers from it.** "What's in my brain", "what is connected to
+  the garden sensors", "how is batch cooking connected to grocery
+  prices", "what do my notes say about deep sleep" — in chat, by voice
+  and with `aria graph` — and the open page follows.
+- **She draws on it** (`brain_recall`, on). When a question bears on
+  notes, the passages that do are put in front of the model with it, and
+  the reply names the notes it went by. An idea being developed gets the
+  same, and its research links to them — so a new project lands on the
+  map already connected.
+- **Export** writes the map into the vault as `ARIA/brain-graph.json` —
+  the node-link form [graphify](https://github.com/Graphify-Labs/graphify)
+  writes — or as an Obsidian canvas. A graph graphify itself made of the
+  vault can be shown and asked about instead (`brain_source: graphify`);
+  see [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md#the-map-and-graphify).
 
 ### Settings
 
 Models — with a **Test** button beside each giant that loads it and
-asks it a question, and whether she starts the model server and keeps
-the everyday models loaded — her voice, the internet, the Obsidian
-brain, Git & GitHub, autopilot's behaviour, and the pipeline's business
-plans, without touching YAML. What you save goes into
+asks it a question, whether she starts the model server and keeps the
+everyday models loaded, and how much she writes — her voice, the
+internet, the Obsidian brain (what the Brain page maps, and whether she
+draws on the notes), Git & GitHub, autopilot's behaviour, and the
+pipeline's business plans, without touching YAML. What you save goes into
 `system/config.local.yml` — your own file, which updates never touch;
 `system/config.yml` keeps the defaults and explains every key.
 
@@ -464,7 +502,7 @@ says. Details and reasoning: **[docs/INTEGRATIONS.md](docs/INTEGRATIONS.md)**.
 | **The internet** | `web_access` (on) | Search and page reading in chat and by voice; sourced research for new ideas and for autopilot tasks | Touch your local network; anything but read |
 | **Git** | `autopilot_git` (on) | A commit per verified task, on `aria/autopilot`, when a project is its own repository | Commit to your base branch; stage files she did not write |
 | **GitHub** | `github_access` (off) | A private repo per project, the branch pushed, a pull request kept open | Push to the base branch; force anything; merge |
-| **Obsidian** | `obsidian_vault` (unset) | Project hubs, dictated notes, saved research, a daily journal | Write outside `<vault>/ARIA/` |
+| **Obsidian** | `obsidian_vault` (unset) | Project hubs, dictated notes, saved research, a daily journal — and all of it read back as a map she answers from | Write outside `<vault>/ARIA/`; read notes of your own unless you switch that on (`brain_scope: vault`) |
 | **Running code** | `autopilot_checks` (sandbox) | The project's own tests after every change, in a sandbox; a change that breaks them is rolled back | Use the network, read your home folder or write outside a scratch copy while testing; start a program — only you do that, in the Run tab |
 | **Your desktop** | — | Open a project's folder, editor or a terminal on your click; a notification when she needs you or a run ends | Open anything but a project's own folder; hand a file to "whatever opens this type" |
 | **Giant models** | `giant_general` … (unset) | Your largest models, one role each, loaded when a task needs them and swapped so only one is in memory | Unload one mid-answer; use one that is still downloading |
@@ -474,7 +512,21 @@ says. Details and reasoning: **[docs/INTEGRATIONS.md](docs/INTEGRATIONS.md)**.
 With `web_access` on, search queries leave your machine; everything else
 stays local. Turn it off and she says plainly that she cannot browse.
 
-## Skills and specialists
+## Agents, skills and specialists
+
+Agents are markdown files in `system/agents/`: a **role**, the **skills**
+it loads, the **model** it runs on (a tier, or a specific model), whether
+it gets live web research, and how its work arrives — `delivers:` and
+`words:`, which the planner reads when it decides who does a task. Six
+ship by default — `planner`, `coder`, `researcher`, `critic`, `scribe`,
+`strategist` — and adding one is dropping another file in the folder.
+
+There is no page of agents: who works on a project is that project's
+**Team** tab, and that is where a task is given to someone else. Outside
+a plan, ask one directly — "ask the critic to review the plan" in chat,
+`bin/aria agent critic "…"` — or queue it as a background **mission**,
+which keeps running with every tab closed and is listed on the Pipeline
+page.
 
 ```bash
 bin/aria install-skills    # clone every source in system/skill-sources.txt
@@ -484,14 +536,22 @@ bin/aria skills prompt docx | wl-copy   # paste a skill into any other AI
 
 Sources are git repos listed in `system/skill-sources.txt`: Anthropic's
 official skills, prompt-master, the Karpathy coding guidelines, 53
-marketing skills, and **[ECC](https://github.com/affaan-m/ecc)** — about
-330 engineering skills and 70 specialist agents. ECC is marked
-`engine-only`: A.R.I.A.'s own agents and autopilot use it, while Claude
-Code sessions in this repo are not handed hundreds of extra skills (for
-Claude Code, install ECC as a plugin instead).
+marketing skills, **[ECC](https://github.com/affaan-m/ecc)** — about
+330 engineering skills and 70 specialist agents —
+**[agent-skills](https://github.com/addyosmani/agent-skills)** — 26
+engineering workflows and five specialist agents — and
+**[ponytail](https://github.com/DietrichGebert/ponytail)**, the skills
+for writing less. The last three are marked `engine-only`: A.R.I.A.'s own
+agents and autopilot use them, while Claude Code sessions in this repo
+are not handed hundreds of extra skills (for Claude Code, install them as
+plugins instead).
 
 Nothing is loaded wholesale. For each project the planner is offered the
 skills and specialists that fit its goal, and a task loads at most a few.
+Skills that shape *how* a piece of work is written rather than what it is
+about (`output_skills`: ponytail, ponytail-review, code-simplification)
+are offered whatever the goal is, once installed; a task's skills are
+yours to change on its Team tab.
 The converter also makes every skill usable outside A.R.I.A.: each becomes
 `skills/<name>/PROMPT.md` plus a manifest, for any model that takes a
 system prompt. Skills that rely on bundled scripts (docx, pdf, pptx…)
@@ -560,6 +620,33 @@ part is there. Whether a task gets a giant is hers to judge
 reviewing on your everyday tiers. The whole setup:
 **[docs/MODEL-GARAGE.md](docs/MODEL-GARAGE.md)**; how such models run at
 all: **[docs/BIG-MODELS.md](docs/BIG-MODELS.md)**.
+
+### Writing less
+
+On a big model that does not fit on the graphics card, a page of text is
+minutes. So every call says what kind of answer it wants — a verdict, a
+plan, a summary, a task — and the kind brings a two-line rule, a length
+in words where the answer is prose, and a hard stop in tokens behind it.
+Answers that are short, or are themselves a document, are asked for
+without reasoning first. The principle is
+[ponytail](https://github.com/DietrichGebert/ponytail)'s — the smallest
+answer that fully does the job — kept to two lines here, because a long
+instruction costs a local model time on every single call.
+
+- **`brevity`** — `off`, `lite`, `full` (the default) or `ultra`:
+  Settings → Models → *How much she writes*.
+- **Edits, not whole files** (`autopilot_edits`, on) — a task changes a
+  file that exists by sending only the lines that change. An edit that
+  does not apply is a rejected attempt, with the reason and the nearest
+  line.
+- **A size for every task** — the planner marks each task small, medium
+  or large, and reads how each agent's work arrives, so it can give a
+  task to the agent that writes less. Agent, model and size are yours to
+  change on the project's Team tab.
+- **Measured, not assumed** — what every call wrote is kept in
+  `system/output.jsonl`, which never leaves your machine. `bin/aria
+  output` shows it by kind of call: run a week at one level and a week at
+  another before believing either.
 
 ### Engines: local models vs Claude
 
@@ -631,6 +718,7 @@ aria/
 │   ├── aria_engine.py         # config, model client, pipeline, chat, agents
 │   ├── aria_autopilot.py      # the autonomous loop
 │   ├── aria_web.py  aria_brain.py  aria_git.py   # her reaches
+│   ├── aria_graph.py          # the vault read back as a map
 │   ├── aria_garage.py         # the giants: one llama-server per role, on demand
 │   ├── aria_voice.py  aria-voice-worker          # her voice and her ears, local
 │   ├── aria-ui                # the app's server
@@ -681,6 +769,20 @@ their own under `vendor/voice/`, and she runs without them.
 - **[VoltAgent/awesome-claude-code-subagents](https://github.com/VoltAgent/awesome-claude-code-subagents)**
   and **[wshobson/commands](https://github.com/wshobson/commands)** — pattern
   libraries the PM can raid when it designs a project's subagent team.
+- **[DietrichGebert/ponytail](https://github.com/DietrichGebert/ponytail)** —
+  the principle behind `brevity`: the smallest answer that fully does the
+  job, and the ladder the coder goes down before writing any code. Its
+  own measurements on a small local model — no stable saving, and slower
+  for the longer prompt — are why her rule is two lines, and why the
+  lengths are enforced by the engine rather than left to an instruction.
+- **[addyosmani/agent-skills](https://github.com/addyosmani/agent-skills)** —
+  engineering workflows as skills, and the model for an agent that says
+  what it delivers.
+- **[Graphify-Labs/graphify](https://github.com/Graphify-Labs/graphify)** —
+  the vocabulary and the file format of the brain map: nodes and links,
+  each connection marked as written down or worked out, communities, hubs
+  and the shortest way between two notes. Her map is her own reading of
+  the notes, in that form, so the two can be exchanged.
 
 ## Guardrails
 

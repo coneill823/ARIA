@@ -9,12 +9,13 @@ audited, or the loop notices it has stopped making progress.
 How one project is worked
   1. ASSESS   What needs doing, what the agents/skills/models/tools on hand
               can do about it, and what they cannot.  -> ASSESSMENT.md
-  2. PLAN     A batch of tasks; each names its agent, skills, model, the
-              files it must read, what it depends on, why it exists and how
-              to tell it is done.                      -> plan.json
+  2. PLAN     A batch of tasks; each names its agent, skills, model and
+              size, the files it must read, what it depends on, why it
+              exists and how to tell it is done.       -> plan.json
   3. EXECUTE  One task at a time, dependency order. The agent sees the goal,
               the project memory, its dependencies' output and the files it
-              asked for; it answers with whole files in `file:` blocks.
+              asked for; it answers with the lines that change (`edit:`
+              blocks) and whole files only where they are new (`file:`).
   4. VERIFY   Mechanical checks first (does the code even parse?), then a
               judge against the task's own done_when. A failed attempt is
               rolled back and retried with the critique; three strikes and
@@ -41,8 +42,9 @@ Guardrails for runs that last days
 
 Everything lives in <project>/autopilot/. The loop is driven by tick(): one
 call = one step, so a crash or restart loses at most the step in flight.
-Signals from outside the loop are files (STOP, STEER, decision-<id>.json):
-the plan and the state are only ever written by whoever holds the lock.
+Signals from outside the loop are files (STOP, STEER, decision-<id>.json,
+assign-<id>.json): the plan and the state are only ever written by whoever
+holds the lock.
 """
 
 import contextlib
