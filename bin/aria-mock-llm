@@ -832,6 +832,8 @@ class Handler(BaseHTTPRequestHandler):
             body.get("think"))
         STATE["calls"].append({"model": model, "system": system[:80],
                                "rules": "OUTPUT RULES" in system,
+                               "skills": re.findall(
+                                   r"--- SKILL: ([\w.-]+) ---", system),
                                "words": (re.findall(
                                    r"At most (\d+) words", system) or [""])[-1],
                                "max_tokens": body.get("max_tokens"),

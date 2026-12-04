@@ -268,7 +268,7 @@ aria:
   # How much the models write. Every word is paid for in time: on a big
   # model that does not fit on the graphics card, a page of text is
   # minutes. (The principle is ponytail's — the smallest answer that fully
-  # does the job: github.com/DietrichGebert/ponytail.)
+  # does the job: github.com/dietrichgebert/ponytail.)
   #   off   = nothing is asked and nothing is limited
   #   lite  = every call is told to give only what was asked for; the
   #           limits are half as wide again
@@ -286,6 +286,13 @@ aria:
   # again: far less writing, and a file too long for the model's window
   # can be changed at all. false = whole files, as before.
   autopilot_edits: true
+
+  # Skills about how a piece of work is written rather than what it is
+  # about. The planner is always offered the ones that are installed and
+  # may load one on a task where less should be written; you can give a
+  # task one yourself on its project's Team tab. They come with
+  # `aria install-skills` (ponytail, agent-skills in skill-sources.txt).
+  output_skills: ponytail, ponytail-review, code-simplification
 
   # After the goal is met and audited:  improve = keep going with
   # improvements until you stop her (or she runs out of improvements

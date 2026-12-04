@@ -9,16 +9,19 @@ import { talk, submit, newChat, openChat, deleteChat, toggleVoice,
 import * as chat from './js/chat.js';
 import * as projects from './js/projects.js';
 import * as board from './js/board.js';
-import * as agents from './js/agents.js';
 import * as settings from './js/settings.js';
 
-// (The orb is no longer a page of its own: it lives behind the chat.)
-const VIEWS = { chat, projects, board, agents, settings };
+// (The orb is no longer a page of its own: it lives behind the chat. The
+// agents are no longer one either: who works on a project is that
+// project's Team tab.)
+const VIEWS = { chat, projects, board, settings };
 const PATHS = { chat: '/', projects: '/projects', board: '/board',
-                agents: '/agents', settings: '/settings' };
+                settings: '/settings' };
 const TITLES = { chat: 'A.R.I.A.', projects: 'A.R.I.A. — Projects',
-                 board: 'A.R.I.A. — Pipeline', agents: 'A.R.I.A. — Agents',
+                 board: 'A.R.I.A. — Pipeline',
                  settings: 'A.R.I.A. — Settings' };
+// pages that are gone: an old link or bookmark lands where their content went
+const MOVED = { '/agents': { view: 'projects', tab: 'team' } };
 let current = null;
 export let appState = null;
 
@@ -96,9 +99,11 @@ export function makeComposer({ placeholder, hint = true } = {}) {
 // --------------------------------------------------------------- router
 
 function parse(loc = location) {
-  const view = Object.keys(PATHS).find(v => PATHS[v] === loc.pathname) || 'chat';
+  const moved = MOVED[loc.pathname];
+  const view = moved ? moved.view
+    : Object.keys(PATHS).find(v => PATHS[v] === loc.pathname) || 'chat';
   const q = new URLSearchParams(loc.search);
-  return { view, slug: q.get('p') || '', tab: q.get('tab') || '',
+  return { view, slug: q.get('p') || '', tab: q.get('tab') || (moved || {}).tab || '',
            file: q.get('f') || '' };
 }
 
@@ -243,9 +248,6 @@ function renderState(st) {
   pp.title = owed ? owed + ' task(s) waiting for your decision'
     : running.length ? 'autopilot is working'
     : asking.length ? asking.length + ' plan(s) waiting for your approval' : '';
-  const pa = $('#pip-agents');
-  pa.className = 'pip' + (st.missions ? ' count' : '');
-  pa.textContent = st.missions ? String(st.missions) : '';
   $('#working-h').hidden = !running.length;
   clear($('#working'), running.map(p => {
     const owes = (p.needs_you || []).length;
@@ -356,7 +358,8 @@ bus.on('pipeline:changed', pollBoardCount);
 
 for (const v of Object.values(VIEWS)) v.init?.({ go, makeComposer });
 renderRecents();
-show(parse());
+if (MOVED[location.pathname]) go(parse(), { replace: true });   // fix the address too
+else show(parse());
 poll();
 pollBoardCount();
 setInterval(poll, 5000);

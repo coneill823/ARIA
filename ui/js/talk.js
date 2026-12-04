@@ -183,7 +183,7 @@ function runAction(ev) {
       bus.emit('pipeline:changed');
       break;
     case 'approve': case 'autopilot-start': case 'autopilot-stop':
-    case 'steer': case 'github-push': case 'task-decision':
+    case 'steer': case 'github-push': case 'task-decision': case 'assign':
       bus.emit('projects:changed', ev.slug);
       break;
   }

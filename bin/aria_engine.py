@@ -216,6 +216,11 @@ def config():
         "brevity": (lambda v: v if v in BREVITY else "full")(
             find("brevity", "full").split(" #")[0].strip().lower()),
         "autopilot_edits": flag("autopilot_edits", "true"),
+        # skills that are about how a piece of work is written, not what
+        # it is about: the planner is always offered the ones installed
+        "output_skills": [s.strip().lower() for s in find(
+            "output_skills", "ponytail, ponytail-review, "
+            "code-simplification").split(" #")[0].split(",") if s.strip()],
         # which notes the map of her brain covers: her own folder in the
         # vault ("aria"), or all of it, read only ("vault")
         "brain_scope": (lambda v: v if v in ("aria", "vault") else "aria")(
@@ -691,7 +696,7 @@ THINK_ROOM = 4000        # tokens a reasoning model needs beyond its prompt
 #
 # The principle — the smallest answer that fully does the job, and never
 # at the price of being right — is ponytail's
-# (github.com/DietrichGebert/ponytail, MIT). The rule here is far shorter
+# (github.com/dietrichgebert/ponytail, MIT). The rule here is far shorter
 # than its prompt on purpose: its own measurements on a small local model
 # show a long prompt costing time without changing what gets written.
 #
@@ -3095,6 +3100,9 @@ def board():
         "knowledge": knowledge,
         "open_tasks": open_tasks,
         "active": active,
+        # background jobs given to an agent in chat ("mission critic to
+        # …"), newest first: their output is something to read, like a note
+        "missions": mission_list()[::-1][:12],
     }
 
 
@@ -3273,6 +3281,24 @@ INTENT_TASK = re.compile(
     r"refuse)\s+(?:the\s+)?(?:task\s+(?:number\s+)?(t?\d+)|(t\d+))\b"
     r"(?:\s+(?:in|on|of|for)\s+(?:the\s+)?(.+?))?"
     r"\s*(?:(?::|,|—|\bwith\b|\bbecause\b)\s*(.+))?$", re.I | re.S)
+# who does a task is the owner's to change while it has not started:
+# "give t5 in larder to the scribe", "assign task 7 of larder to critic"
+# "let the critic do t5 in larder". The project goes without saying when
+# only one has that task waiting to start.
+INTENT_ASSIGN = re.compile(
+    r"^\s*(?:give|assign|hand|re-?assign|move)\s+(?:the\s+)?"
+    r"(?:task\s+(?:number\s+)?(t?\d+)|(t\d+))"
+    r"(?:\s+(?:in|on|of|for)\s+(?:the\s+)?(.+?))?"
+    r"\s+to\s+(?:the\s+)?(\w[\w-]*)(?:\s+agent)?\s*[.!]?\s*$", re.I)
+INTENT_ASSIGN_BY = re.compile(
+    r"^\s*(?:let|have|make|get)\s+(?:the\s+)?(\w[\w-]*)(?:\s+agent)?\s+"
+    r"(?:to\s+)?(?:do|take|handle|write|work\s+on)\s+(?:the\s+)?"
+    r"(?:task\s+(?:number\s+)?(t?\d+)|(t\d+))"
+    r"(?:\s+(?:in|on|of|for)\s+(?:the\s+)?(.+?))?\s*[.!]?\s*$", re.I)
+INTENT_TEAM = re.compile(
+    r"^\s*(?:who(?:'s| is)\s+(?:working\s+)?on|which\s+agents?\s+(?:are|is)"
+    r"\s+(?:working\s+)?on|(?:the\s+)?(?:team|agents)\s+(?:for|of|on))\s+"
+    r"(?:the\s+)?(.+?)\s*\??\s*$", re.I)
 INTENT_AUTOPILOT = re.compile(
     r"^\s*(?:work on|start (?:work(?:ing)? on|autopilot(?: on| for)?)|"
     r"autopilot|begin(?: work(?:ing)? on)?|resume(?: work(?:ing)? on)?|"
@@ -3374,7 +3400,7 @@ INTENT_TRY = re.compile(
     r"run\s+the\s+(?:tests|checks)\s+(?:for|of|on))\s+(.+?)\s*$", re.I)
 INTENT_NAVIGATE = re.compile(
     r"^\s*(?:open|show(?: me)?|go to|take me to|switch to|bring up)\s+"
-    r"(?:the\s+)?(.+?)(?:\s+(?:page|tab|view|screen))?\s*$", re.I)
+    r"(?:the\s+|my\s+)?(.+?)(?:\s+(?:page|tab|view|screen))?\s*$", re.I)
 INTENT_BRAIN = re.compile(
     r"^\s*(?:(?:note|save|write|add)(?: this| that| it)? (?:to|in|into) "
     r"(?:my |the )?(?:second brain|brain|obsidian|vault)|brain note|"
@@ -3408,8 +3434,12 @@ VIEWS = {"chat": "chat", "conversation": "chat", "home": "chat",
          "gantt chart": "projects", "timeline": "projects",
          "board": "board", "pipeline": "board", "pipeline board": "board",
          "inbox": "board", "ideas": "board",
-         "agents": "agents", "agent": "agents", "missions": "agents",
-         "team": "agents", "skills": "agents",
+         # agents are part of a project now: its Team tab
+         "agents": "projects", "agent": "projects", "team": "projects",
+         "skills": "projects", "missions": "board",
+         "brain": "brain", "graph": "brain", "brain graph": "brain",
+         "knowledge graph": "brain", "second brain": "brain",
+         "obsidian": "brain", "vault": "brain",
          "orb": "orb", "focus mode": "orb", "voice": "orb",
          "settings": "settings", "preferences": "settings"}
 PROJECT_TABS = {"gantt": "gantt", "gantt chart": "gantt", "timeline": "gantt",
@@ -3421,6 +3451,8 @@ PROJECT_TABS = {"gantt": "gantt", "gantt chart": "gantt", "timeline": "gantt",
                 "changes": "changes", "changelog": "changes",
                 "report": "report", "final report": "report",
                 "live": "live", "activity": "live",
+                "team": "team", "agents": "team", "agent": "team",
+                "skills": "team", "who": "team",
                 "assessment": "brief", "plan": "kanban"}
 
 
@@ -3442,8 +3474,10 @@ def command_phrases(cfg=None):
            "open <project> in my editor", "refine <project>",
            "run <project>",
            "ask the <agent> to <task>", "mission <agent> to <task>",
+           "who is working on <project>",
+           "give <task id> in <project> to <agent>",
            "use skill <name>", "drop skill",
-           "open <chat|projects|board|agents|settings>"]
+           "open <chat|projects|board|brain|settings>"]
     if cfg["webhooks"]:
         out.append("trigger <webhook>")
     if cfg["web_access"]:
@@ -3552,6 +3586,29 @@ def _detect(text, cfg):
             return {"action": "github-push", "slug": slug}
     # commands that name a project: an unmatched name gets a straight "no
     # such project" rather than a chat model's improvisation
+    m, by = INTENT_ASSIGN.match(text), INTENT_ASSIGN_BY.match(text)
+    if m or by:
+        task_id, said, agent = (
+            (m.group(1) or m.group(2), m.group(3), m.group(4)) if m else
+            (by.group(2) or by.group(3), by.group(4), by.group(1)))
+        task_id = task_id.lower()
+        task_id = task_id if task_id.startswith("t") else "t" + task_id
+        among = []
+        if said:
+            slug = match_project(said)
+            if not slug:
+                return {"action": "no-project", "said": said.strip()}
+        else:                 # no project named: the one where it can move
+            among = [p["slug"] for p in list_projects()
+                     if task_id in p.get("open_tasks", [])]
+            slug = among[0] if len(among) == 1 else ""
+        return {"action": "assign", "slug": slug, "agent": agent.lower(),
+                "task": task_id, "among": [] if slug else among}
+    m = INTENT_TEAM.match(text)
+    if m:
+        slug = match_project(m.group(1))
+        if slug:
+            return {"action": "team", "slug": slug}
     m = INTENT_TASK.match(text)
     if m:
         task_id = (m.group(2) or m.group(3)).lower()
@@ -3794,6 +3851,29 @@ def perform(intent, source="chat"):
                     "plan around it."))
             except ValueError:
                 out.update(slug=slug, say=nothing)
+    elif action == "assign":
+        slug = intent["slug"]
+        if not slug:
+            among = intent.get("among") or []
+            out["say"] = (
+                f"{intent['task']} has not started in more than one project "
+                f"({', '.join(among)}) — say which: 'give {intent['task']} "
+                f"in {among[0]} to the {intent['agent']}'." if among else
+                f"No project has a task {intent['task']} that has not "
+                "started — only those can be given to someone else.")
+            return out
+        try:
+            done = autopilot_assign(slug, intent["task"],
+                                    agent=intent["agent"], via=source)
+            out.update(slug=slug, task=done["id"], say=(
+                f"{done['id']} — “{done['title']}” — goes to the "
+                f"{done['agent']} now."))
+        except ValueError as exc:
+            out.update(slug=slug, say=str(exc)[0].upper() + str(exc)[1:]
+                       + ".")
+    elif action == "team":
+        out.update(slug=intent["slug"], say=team_text(intent["slug"]),
+                   view="projects", tab="team")
     elif action == "autopilot-start":
         slug = intent["slug"]
         try:
@@ -3891,8 +3971,13 @@ def perform(intent, source="chat"):
                    where=str(_project_dir(intent["slug"])))
     elif action == "navigate":
         names = {"chat": "the chat", "projects": "Projects",
-                 "board": "the pipeline board", "agents": "Agents",
+                 "board": "the pipeline board", "brain": "the brain",
                  "settings": "Settings"}
+        if intent.get("tab") == "team" and not intent.get("say"):
+            intent = dict(intent, say=(
+                "Opening the team"
+                + (f" of {intent['slug']}" if intent.get("slug") else "")
+                + " — agents are part of each project now."))
         out.update(view=intent["view"], tab=intent.get("tab", ""),
                    slug=intent.get("slug", ""),
                    say=intent.get("say") or (
@@ -4982,7 +5067,7 @@ def list_projects():
                 except ValueError:
                     pass
             done = total = 0
-            gated = []
+            gated, unstarted = [], []
             if (auto / "plan.json").is_file():
                 try:
                     tasks = json.loads((auto / "plan.json").read_text(
@@ -4991,6 +5076,9 @@ def list_projects():
                                  if t.get("status") != "skipped"])
                     done = len([t for t in tasks
                                 if t.get("status") == "done"])
+                    # not started: these can still be given to someone else
+                    unstarted = [str(t.get("id")) for t in tasks
+                                 if t.get("status") == "todo"]
                     # waiting on the owner — minus what they have already
                     # answered (an answer is a file until she folds it in)
                     gated = [{"id": str(t.get("id")),
@@ -5019,6 +5107,7 @@ def list_projects():
                         "waiting": state.get("waiting", ""),
                         "failed": (state.get("stats") or {}).get("failed", 0),
                         "done": done, "total": total, "needs_you": gated,
+                        "open_tasks": unstarted,
                         "has_plan": _project_doc(d, "proposed-plan") is not None})
     return out
 
@@ -5607,6 +5696,46 @@ def autopilot_decide(slug, task_id, approve=True, note="", via="app"):
                                via=via)
 
 
+def autopilot_assign(slug, task_id, agent=None, model=None, size=None,
+                     skills=None, via="app"):
+    """The owner's own choice of who does a task that has not started —
+    which agent, on which model, how big, with what know-how."""
+    return _autopilot().assign(slug, task_id, agent=agent, model=model,
+                               size=size, skills=skills, via=via)
+
+
+def project_team(slug):
+    """Who works on a project, what each wrote, who else could."""
+    return _autopilot().team(slug)
+
+
+def team_text(slug):
+    """The team of a project, the way she would say it."""
+    data = project_team(slug)
+    if not data["agents"]:
+        return (f"Nobody has been given work on {slug} yet — the team is "
+                "chosen when its first batch is planned.")
+    said = []
+    for a in data["agents"][:5]:
+        t = a["tasks"]
+        bits = [f"{t['done']} done" if t["done"] else "",
+                f"{t['active']} in hand" if t["active"] else "",
+                f"{t['todo']} to do" if t["todo"] else "",
+                f"{t['failed']} failed" if t["failed"] else ""]
+        said.append(f"the {a['name']} — " + ", ".join(b for b in bits if b)
+                    + (f", about {a['tokens']:,} tokens written"
+                       if a["tokens"] else ""))
+    left = len(data["open"])
+    if not left:
+        return f"On {slug}: " + "; ".join(said) + "."
+    first = data["open"][0]
+    other = next((n for n in data["names"] if n != first["agent"]), "critic")
+    return (f"On {slug}: " + "; ".join(said) + "."
+            + f" {left} task{'s have' if left != 1 else ' has'} not "
+              "started and can still be given to someone else — say "
+              f"'give {first['id']} in {slug} to the {other}'.")
+
+
 def autopilot_tick(slug, emit):
     return _autopilot().tick(slug, emit)
 
@@ -5827,7 +5956,7 @@ _TEXT_KEYS = {"obsidian_vault", "fast", "smart", "deep", "stt_model",
               "giant_coder", "giants_flags", "editor", "terminal",
               "heartbeat_url", "voice_name", "alexa_url",
               "alexa_skill_id", "based_in", "ollama_keep_alive",
-              "ollama_command"}
+              "ollama_command", "output_skills"}
 SETTABLE = _BOOL_KEYS | set(_CHOICE_KEYS) | _NUMBER_KEYS | _TEXT_KEYS
 
 

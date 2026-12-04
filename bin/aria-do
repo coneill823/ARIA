@@ -23,6 +23,9 @@ itself and hands everything below to this script:
   autopilot <slug> start|stop|status|run|steer "guidance"
   autopilot <slug> approve-task <id> ["your decision"]
   autopilot <slug> skip-task <id> ["why"]      a task that waits on you
+  autopilot <slug> team          who works on it, and what each wrote
+  autopilot <slug> assign <id> [agent=…] [model=…] [size=…] [skills=a,b]
+                                 your own choice for a task not started
   autopilot <slug> refine        review the whole codebase and refine it
                                  without changing what it does
   run <slug> [n] [--no-sandbox]  how a project is started — or start entry
@@ -325,6 +328,43 @@ def cmd_autopilot(args):
                  if state["status"] == "running" else ""))
         print("without the always-on server, work it here: "
               f"aria autopilot {slug} run")
+    elif action == "team":
+        data = eng.project_team(slug)
+        for a in data["agents"]:
+            t = a["tasks"]
+            print(f"{a['name']:<12} {t['done']} done, {t['active']} in hand, "
+                  f"{t['todo']} to do, {t['failed']} failed · "
+                  f"{a['tokens']:,} tokens written"
+                  + (f" ({a['per_task']:,} a finished task)"
+                     if a["per_task"] else "")
+                  + (f"\n{'':<13}{a['delivers']}" if a["delivers"] else ""))
+        if not data["agents"]:
+            print("nobody has been given work yet")
+        if data["open"]:
+            print("\nnot started — yours to re-assign:")
+            for t in data["open"]:
+                print(f"  {t['id']:5} {t['agent']:<11} {t['size']:<7} "
+                      f"{t['model'] or '(own model)':<14} {t['title']}")
+        if data["available"]:
+            print("\ncould also be given work: "
+                  + ", ".join(a["name"] for a in data["available"]))
+    elif action == "assign":
+        need(args, 4, "autopilot <slug> assign <task-id> [agent=…] "
+                      "[model=…] [size=…] [skills=a,b]")
+        given = {}
+        for word in args[3:]:
+            key, eq, value = word.partition("=")
+            if not eq:                       # a bare word is the agent
+                key, value = "agent", word
+            if key not in ("agent", "model", "size", "skills"):
+                sys.exit(f"aria: {key}? — agent=, model=, size= or skills=")
+            given[key] = [v for v in value.split(",") if v] \
+                if key == "skills" else value
+        done = eng.autopilot_assign(slug, args[2], via="cli", **given)
+        print(f"{done['id']} — {done['title']}: {done['agent']}, "
+              f"{done['model'] or 'its own model'}, {done['size']}"
+              + (f", skills {', '.join(done['skills'])}"
+                 if done["skills"] else ""))
     elif action in ("approve-task", "skip-task"):
         need(args, 3, f'autopilot <slug> {action} <task-id> ["note"]')
         done = eng.autopilot_decide(slug, args[2],

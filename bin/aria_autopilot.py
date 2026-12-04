@@ -944,8 +944,15 @@ def capabilities(goal_text, cfg=None):
                            "model": a["model"],
                            "delivers": a.get("delivers", ""),
                            "words": a.get("words", 0), "library": True})
+    # know-how about how a piece of work is written rather than what it
+    # is about (ponytail's "smallest change that fully solves the task"):
+    # no goal makes it relevant, so it is offered whatever the goal is
+    shaping = [{"name": s["name"], "description": s.get("description", "")}
+               for s in eng.skill_index()
+               if s["name"].lower() in cfg["output_skills"]]
     skills = [{"name": s["name"], "description": s.get("description", "")}
-              for s in eng.relevant_skills(goal_text, k=14)]
+              for s in eng.relevant_skills(goal_text, k=14)
+              if s["name"].lower() not in cfg["output_skills"]]
     tiers = {t: eng.resolve_tier(t, cfg).get("spec", "")
              for t in ("fast", "smart", "deep")}
     extra = [m for m in eng.installed_models(cfg)
@@ -987,7 +994,8 @@ def capabilities(goal_text, cfg=None):
                         if cfg["github_access"] else ""))
     if eng.brain_ready(cfg):
         tools.append("notes mirrored into the owner's Obsidian vault")
-    return {"agents": agents, "skills": skills, "tiers": tiers,
+    return {"agents": agents, "skills": skills, "output_skills": shaping,
+            "tiers": tiers,
             "models": extra, "giants": giants, "use": cfg["giants_use"],
             "tools": tools, "limits": limits}
 
@@ -1005,6 +1013,13 @@ def capabilities_text(cap, budget=3200):
     lines.append("\nSKILLS (optional know-how a task can load):")
     lines += [f"- {s['name']} — {eng.clip(s['description'], 110)}"
               for s in cap["skills"]] or ["- (none installed)"]
+    if cap.get("output_skills"):
+        lines.append(
+            "\nSKILLS THAT SHAPE THE OUTPUT (a task that loads one writes "
+            "less and plainer; the skill is read in full first, so load "
+            "one where the piece is medium or large, not on a small task):")
+        lines += [f"- {s['name']} — {eng.clip(s['description'], 150)}"
+                  for s in cap["output_skills"]]
     lines.append("\nMODELS:")
     lines += [f"- {tier} = {spec}" + {
         "fast": "  (quick drafting, summaries, simple edits)",
@@ -1109,6 +1124,8 @@ Rules:
   is the slowest thing this machine does: choose the smallest that holds
   the whole task, and split what would be "large" where it can be split.
 - "skills": up to 3 names from SKILLS that genuinely help; otherwise [].
+  Where SKILLS THAT SHAPE THE OUTPUT are listed, one of them may be among
+  the three.
 - Keep your own words short: "detail" at most 60 words, "why" and
   "done_when" one sentence each.
 - "model": "" uses the agent's default. Set "fast", "smart" or "deep" (or a
@@ -1194,6 +1211,7 @@ SIZES = {
               "the task does not ask for."),
 }
 _SIZE_WORDS = {"short": "small", "normal": "medium", "long": "large",
+               "little": "small", "tiny": "small", "big": "large",
                "s": "small", "m": "medium", "l": "large"}
 
 
@@ -1438,6 +1456,251 @@ def _with_decisions(plan, auto):
         if d and t["status"] == "todo" and t.get("needs_human"):
             _settle(t, d)
     return plan
+
+
+# ------------------------------------------------------------ the team
+#
+# Who works on a project is part of the project. The planner picks an
+# agent, a model and a size for every task — the three things that decide
+# how much gets written to do it — and the owner can change any of them
+# for a task that has not started. What each agent then wrote is counted,
+# so the choice can be judged by its result. (There used to be an Agents
+# page beside Projects. Nothing on it belonged to a project, so nothing on
+# it could be judged.)
+
+def _pending_assignments(auto):
+    """The owner's choices that are not folded into the plan yet."""
+    out = {}
+    for f in sorted(auto.glob("assign-*.json")):
+        d = _read_json(f, None)
+        if isinstance(d, dict) and d.get("task"):
+            out[str(d["task"])] = d
+    return out
+
+
+def _reassign(task, change):
+    """Put the owner's choice on a task."""
+    for key in ("agent", "size", "skills"):
+        if key in change:
+            task[key] = change[key]
+    if "skills" in change:
+        task["auto_skills"] = False
+    if "model" in change:
+        task["model"] = change["model"]
+        task.pop("escalated", None)
+        if change["model"]:
+            task["model_why"] = "your choice"
+        else:
+            task.pop("model_why", None)
+    # what the owner set stays as they set it: no giant is put in its place
+    task["assigned_by"] = sorted(set(task.get("assigned_by", []))
+                                 | (set(change) & {"agent", "model", "size",
+                                                   "skills"}))
+
+
+def _apply_assignments(slug):
+    """Fold the owner's choices into the plan. Only ever called with the
+    project lock held."""
+    auto = _auto(slug)
+    files = sorted(auto.glob("assign-*.json"))
+    if not files:
+        return 0
+    plan = _plan(slug)
+    by = {t["id"]: t for t in plan["tasks"]}
+    applied = 0
+    for f in files:
+        d = _read_json(f, None)
+        task = by.get(str((d or {}).get("task"))) if isinstance(d, dict) \
+            else None
+        if task is not None and task["status"] == "todo":
+            _reassign(task, d)
+            applied += 1
+        f.unlink(missing_ok=True)
+    if applied:
+        _save_plan(slug, plan)
+    return applied
+
+
+def _with_assignments(plan, auto):
+    """The plan as the owner should see it: their choices show at once,
+    also while she is mid-step."""
+    pending = _pending_assignments(auto)
+    for t in plan["tasks"]:
+        d = pending.get(t["id"])
+        if d and t["status"] == "todo":
+            _reassign(t, d)
+    return plan
+
+
+def assign(slug, task_id, agent=None, model=None, size=None, skills=None,
+           via="app"):
+    """The owner's own choice of who does a task, on which model, how big
+    it is and what know-how it loads — for a task that has not started.
+    None leaves a thing as it is. Like an answer on a waiting task, it is
+    a file: it shows at once and is folded into the plan before her next
+    step. Returns the task as it now stands."""
+    eng._project_dir(slug)                       # validates the slug
+    task_id = str(task_id or "").strip().lower()
+    if not re.fullmatch(r"[a-z0-9_-]{1,40}", task_id):
+        raise ValueError("that is not a task id")
+    auto = _auto(slug)
+    cfg = eng.config()
+    task = next((t for t in _plan(slug)["tasks"] if t["id"] == task_id), None)
+    if task is None:
+        raise ValueError(f"{slug} has no task with the id {task_id}")
+    if task["status"] != "todo":
+        raise ValueError(
+            f"{task_id} is {_STATUS_SAYS.get(task['status'], task['status'])}"
+            " — only a task that has not started can be given to someone "
+            "else")
+    change = {}
+    if agent is not None:
+        agent = str(agent).strip().lower()
+        if eng.get_agent(agent) is None:
+            raise ValueError(f"there is no agent called “{agent}”")
+        change["agent"] = agent
+    if model is not None:
+        model = str(model).strip()
+        if model and not _valid_model(model, cfg, eng.installed_models(cfg)):
+            raise ValueError(
+                f"“{model}” is not a model she can use here — a tier (fast, "
+                "smart, deep), a giant's role, or backend/model")
+        change["model"] = model
+    if size is not None:
+        low = str(size).strip().lower()
+        if _SIZE_WORDS.get(low, low) not in SIZES:
+            raise ValueError("a size is small, medium or large")
+        change["size"] = _size(size)
+    if skills is not None:
+        have = set(eng.list_skill_names())
+        skills = list(dict.fromkeys(
+            str(s).strip() for s in _listed(skills) if str(s).strip()))
+        missing = [s for s in skills if s not in have]
+        if missing:
+            raise ValueError("not installed: " + ", ".join(missing[:3]))
+        if len(skills) > 3:
+            raise ValueError("a task loads three skills at most — each one "
+                             "is read in full before it starts")
+        change["skills"] = skills
+    if not change:
+        raise ValueError("nothing to change")
+    before = _pending_assignments(auto).get(task_id, {})
+    _write_json(auto / f"assign-{task_id}.json",
+                {**before, **change, "task": task_id, "via": via,
+                 "at": _stamp()})
+    said = [f"to {change['agent']}" if "agent" in change else "",
+            f"on {_model_name(change['model'], cfg) if change['model'] else 'the agent’s own model'}"
+            if "model" in change else "",
+            f"as a {change['size']} task" if "size" in change else "",
+            ("with " + ", ".join(change["skills"]) if change["skills"]
+             else "with no skills") if "skills" in change else ""]
+    _activity(slug, "info", f"you gave {task_id} — {task['title']} — "
+              + ", ".join(x for x in said if x))
+    try:
+        with _locked(slug):
+            _apply_assignments(slug)
+    except Busy:
+        pass                 # she is mid-step; it is applied before the next
+    task = next(t for t in _with_assignments(_plan(slug), auto)["tasks"]
+                if t["id"] == task_id)
+    return {k: task.get(k) for k in ("id", "title", "agent", "model", "size",
+                                     "skills", "assigned_by")}
+
+
+_STATUS_SAYS = {"inprogress": "being worked on", "reviewing": "being checked",
+                "done": "done", "failed": "over (it failed)",
+                "skipped": "skipped"}
+
+
+def team(slug):
+    """Who works on a project, and what the choice of them cost: every
+    agent with tasks here — what it is for, how its work arrives, how many
+    tasks it has in each state, what it wrote and how long that took —
+    the agents that could be given work, the tasks that can still be
+    re-assigned, and where the project's writing went by kind of call."""
+    eng._project_dir(slug)
+    auto = eng._auto_dir(slug, create=False)
+    cfg = eng.config()
+    plan = _with_assignments(_with_decisions(_plan(slug), auto), auto) \
+        if (auto / "plan.json").is_file() else {"tasks": []}
+    tasks = plan["tasks"] + _archived(auto)
+    written = eng.output_report(0, project=slug)
+    wrote = {a["name"]: a for a in written["agents"]}
+
+    def card(a):
+        return {"name": a["name"], "role": a["role"],
+                "delivers": a.get("delivers", ""), "words": a.get("words", 0),
+                "model": a["model"], "library": a["library"],
+                "source": a.get("source", "")}
+
+    rows = {}
+    for t in tasks:
+        row = rows.setdefault(t["agent"], {
+            "done": 0, "todo": 0, "active": 0, "failed": 0, "skipped": 0,
+            "seconds": 0.0, "attempts": 0})
+        row[{"inprogress": "active", "reviewing": "active"}.get(
+            t["status"], t["status"])] += 1
+        row["seconds"] += t.get("seconds", 0)
+        row["attempts"] += t.get("attempts", 0)
+    on = []
+    for name, row in rows.items():
+        a = eng.get_agent(name)
+        w = wrote.get(name, {})
+        on.append({**(card(a) if a else {
+            "name": name, "role": "(this agent is no longer installed)",
+            "delivers": "", "words": 0, "model": "", "library": True,
+            "source": ""}),
+            "tasks": {k: row[k] for k in ("done", "todo", "active", "failed",
+                                          "skipped")},
+            "attempts": row["attempts"], "seconds": round(row["seconds"]),
+            "tokens": w.get("tokens", 0), "thought": w.get("thought", 0),
+            "calls": w.get("calls", 0), "cut": w.get("cut", 0),
+            "per_task": round(w.get("tokens", 0) / row["done"])
+            if row["done"] and w.get("tokens") else 0})
+    on.sort(key=lambda r: -(r["tasks"]["done"] + r["tasks"]["active"]
+                            + r["tasks"]["todo"]))
+    goal = eng._project_goal(slug, 1500)
+    bench = [card(a) for a in eng.list_agents() if a["name"] not in rows]
+    for hit in eng.relevant_agents(goal, k=8):
+        a = eng.get_agent(hit["name"])
+        if a and a["name"] not in rows \
+                and a["name"] not in {b["name"] for b in bench}:
+            bench.append(card(a))
+    tiers = {t: eng.resolve_tier(t, cfg).get("spec", "")
+             for t in ("fast", "smart", "deep")}
+    models = [{"value": "", "label": "the agent's own"}]
+    models += [{"value": t, "label": f"{t} — {spec}"}
+               for t, spec in tiers.items()]
+    if cfg["giants_use"] != "never":
+        for role, info in aria_garage.configured(cfg).items():
+            if aria_garage.available(role, cfg)[0]:
+                models.append({"value": role, "label":
+                               f"the {role} giant — {info['label']} (slow)"})
+    models += [{"value": m["spec"], "label": m["spec"]}
+               for m in eng.installed_models(cfg)
+               if m["spec"] not in tiers.values()][:12]
+    how = {"edit": 0, "file": 0}
+    for r in eng.project_changes(slug):
+        for f in r.get("files", []):
+            if f.get("action") == "modified":
+                how["edit" if f.get("how") == "edit" else "file"] += 1
+    return {
+        "slug": slug, "agents": on, "available": bench,
+        "open": [{"id": t["id"], "title": t["title"], "agent": t["agent"],
+                  "model": t.get("model", ""), "size": _size(t.get("size")),
+                  "skills": t.get("skills", []), "attempts": t["attempts"],
+                  "needs_human": bool(t.get("needs_human")),
+                  "assigned_by": t.get("assigned_by", []),
+                  "why": t.get("why", "")}
+                 for t in plan["tasks"] if t["status"] == "todo"],
+        "names": sorted({a["name"] for a in on if a["model"]}
+                        | {a["name"] for a in bench}),
+        "models": models, "sizes": list(SIZES),
+        "skills": eng.list_skill_names()[:400],
+        "written": {"total": written["total"], "kinds": written["kinds"]},
+        "changed": how, "brevity": cfg["brevity"],
+        "edits": cfg["autopilot_edits"],
+    }
 
 
 # ------------------------------------------------------------ assess
@@ -2798,6 +3061,7 @@ def _run_task(slug, state, plan, task, cfg, emit):
             # the giant that fits the work, if the owner has one.
             if task["attempts"] == MAX_ATTEMPTS - 1 \
                     and cfg["giants_use"] != "never" \
+                    and "model" not in task.get("assigned_by", []) \
                     and not eng.task_role(model_spec, cfg):
                 role = _matching_giant(task, cfg)
                 if role:
@@ -3472,6 +3736,7 @@ def _step(slug, state, cfg, emit):
                   "reached")
         return "finalized"
     _apply_decisions(slug, state)          # the owner's answers on held tasks
+    _apply_assignments(slug)               # …and who they gave a task to
     steered = _steered(auto, state)
     if state.get("gate_wait"):
         waiting_plan = _plan(slug)
@@ -4028,7 +4293,7 @@ def _brief_task(t):
             "first_started", "finished", "depends_on", "attempts", "files",
             "skills", "why", "detail", "done_when", "feedback", "decision",
             "research", "hard", "escalated", "model_why", "milestone",
-            "needs_human", "refine")
+            "needs_human", "refine", "size", "tokens", "assigned_by")
     row = {k: t[k] for k in keep if k in t}
     row.setdefault("depends_on", [])
     row["took"] = t.get("seconds", 0)
@@ -4347,7 +4612,7 @@ def view(slug):
         body = f.read_text(encoding="utf-8", errors="replace")
         return body[-tail:] if tail else body
 
-    plan = _with_decisions(_plan(slug), auto) \
+    plan = _with_assignments(_with_decisions(_plan(slug), auto), auto) \
         if (auto / "plan.json").is_file() else {"tasks": []}
     road = roadmap_view(slug, plan)
     ahead = forecast(slug, plan, state, road=road)

@@ -27,3 +27,15 @@ https://github.com/coreyhaines31/marketingskills
 # few. For Claude Code itself, install it as a plugin instead:
 #   /plugin marketplace add https://github.com/affaan-m/ECC
 https://github.com/affaan-m/ecc  engine-only
+
+# ponytail: "the smallest change that fully solves the task, and a reply a
+# busy human understands in one read". Her own brevity setting follows the
+# same principle on every call; these are the skills themselves, which the
+# planner can load on a task where less should be written
+# (output_skills in config.yml).
+https://github.com/dietrichgebert/ponytail  engine-only
+
+# agent-skills: 26 engineering workflows (spec, plan, incremental
+# implementation, test-driven development, review, simplification…) and
+# five reviewers for the agent library.
+https://github.com/addyosmani/agent-skills  engine-only

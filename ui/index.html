@@ -20,7 +20,6 @@
     <a href="/" data-view="chat"><span class="ico">◆</span><span class="lbl">Chat</span></a>
     <a href="/projects" data-view="projects"><span class="ico">▣</span><span class="lbl">Projects</span><span class="pip" id="pip-projects"></span></a>
     <a href="/board" data-view="board"><span class="ico">▦</span><span class="lbl">Pipeline</span><span class="pip" id="pip-board"></span></a>
-    <a href="/agents" data-view="agents"><span class="ico">⬡</span><span class="lbl">Agents</span><span class="pip" id="pip-agents"></span></a>
     <a href="/settings" data-view="settings"><span class="ico">⚙</span><span class="lbl">Settings</span></a>
   </nav>
 
@@ -64,6 +63,7 @@
     </header>
     <div class="tabs" id="proj-tabs">
       <button data-tab="kanban">Board</button>
+      <button data-tab="team" title="who works on this project, what each wrote, and who gets what">Team</button>
       <button data-tab="gantt">Gantt</button>
       <button data-tab="live">Live</button>
       <button data-tab="files">Files</button>
@@ -102,37 +102,6 @@
         <div id="log"><div class="empty">Idle. Run triage or develop to watch
         the model read, think token by token, decide, and move files.</div></div>
       </aside>
-    </div>
-  </section>
-
-  <!-- ========================================================== agents -->
-  <section class="view" id="view-agents" hidden>
-    <div id="agents-layout">
-      <div id="agents-list">
-        <div class="section-h">The team</div>
-        <div class="hint">Markdown files in <code>system/agents/</code> — a
-        role, the skills it loads, and the model it runs on. Autopilot
-        assigns them task by task.</div>
-        <div id="agents-core"></div>
-        <div class="section-h">Library <span class="n" id="n-library"></span></div>
-        <div class="hint" id="library-hint"></div>
-        <input id="library-filter" placeholder="filter specialists…" hidden>
-        <div id="agents-library"></div>
-        <div class="section-h">Missions</div>
-        <div class="hint">Background jobs — they keep running with every
-        tab closed. Click one to read its output.</div>
-        <div id="missions"></div>
-      </div>
-      <div id="agents-work">
-        <div id="agent-picked" class="hint">Pick an agent on the left.</div>
-        <textarea id="agent-task" placeholder="Describe the task… (in chat you can also say: “ask the critic to review the plan”)"></textarea>
-        <div class="row">
-          <button class="btn primary" id="agent-run">Run now</button>
-          <button class="btn" id="agent-mission" title="queue it to run in the background">Queue as mission</button>
-          <span class="hint" id="skills-note"></span>
-        </div>
-        <div id="agent-out" class="output"><span class="dim">output appears here, streamed token by token</span></div>
-      </div>
     </div>
   </section>
 

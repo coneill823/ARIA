@@ -33,6 +33,11 @@ serve the same shell, ui/index.html; its assets come from /ui/<file>.
                         "text"?}
   POST /api/approve-task  {"slug", "id", "note"?}  a task that waits on you:
   POST /api/skip-task     {"slug", "id", "note"?}  let it run / decline it
+  GET  /api/project/team?slug=   who works on it, what each wrote, which
+                       tasks can still be given to someone else
+  POST /api/project/assign  {"slug", "id", "agent"?, "model"?, "size"?,
+                       "skills"?}  your choice for a task not yet started
+  GET  /api/output?days=&project=   what the models wrote, by kind of call
   GET  /api/garage     the giant models: one per role, what is loaded
   POST /api/garage     {"action": scan|load|unload, "folder"?, "role"?}
   POST /api/open       {"slug", "path"?, "how": folder|editor|terminal}
@@ -75,7 +80,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import aria_engine as eng  # noqa: E402
 
 UI_DIR = eng.ROOT / "ui"
-VIEWS = ("/", "/chat", "/projects", "/board", "/agents", "/orb", "/settings")
+# (/agents and /orb are pages that are gone: the app shell still answers,
+# and sends an old link to where their content went.)
+VIEWS = ("/", "/chat", "/projects", "/board", "/brain", "/agents", "/orb",
+         "/settings")
 RUN_LOCK = threading.Lock()  # one pipeline run at a time
 IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg",
                ".jpeg": "image/jpeg", ".gif": "image/gif",
@@ -89,7 +97,7 @@ CONFIG_KEYS = ("obsidian_vault", "auto_pipeline", "business_plans",
                "autopilot_max_tasks", "autopilot_max_iterations",
                "autopilot_max_hours", "autopilot_stall_limit",
                "context_tokens", "thinking", "brevity", "autopilot_edits",
-               "brain_scope", "ollama_autostart",
+               "output_skills", "brain_scope", "ollama_autostart",
                "models_warm", "ollama_keep_alive", "ollama_command",
                "giant_general",
                "giant_research",
@@ -212,6 +220,7 @@ def config_view():
         "brevity": cfg["brevity"],
         "written": eng.output_report(7)["total"],
         "autopilot_edits": cfg["autopilot_edits"],
+        "output_skills": ", ".join(cfg["output_skills"]),
         "brain_scope": cfg["brain_scope"],
         "ollama_autostart": cfg["ollama_autostart"],
         "models_warm": cfg["models_warm"],
@@ -412,20 +421,29 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"projects": eng.list_projects()})
         elif path == "/api/project":
             self.send_json(eng.project_view(arg("slug")))
+        elif path == "/api/project/team":
+            self.send_json(eng.project_team(arg("slug")))
+        elif path == "/api/output":
+            self.send_json(eng.output_report(
+                int(arg("days") or 7) if (arg("days") or "7").isdigit()
+                else 7, arg("project") or ""))
         elif path == "/api/project/live":
             ap = eng._autopilot()
             slug = arg("slug")
             eng._project_dir(slug)
             state = ap._state(slug)
             state.pop("run_started", None)
-            plan = ap._with_decisions(ap._plan(slug), ap._auto(slug))
+            plan = ap._with_assignments(
+                ap._with_decisions(ap._plan(slug), ap._auto(slug)),
+                ap._auto(slug))
             self.send_json({"slug": slug, "state": state,
                             "activity": ap.activity(slug, limit=60),
                             "live": ap.live(slug),
                             "outputs": ap.outputs(slug, limit=12),
                             "tasks": [{k: t.get(k) for k in
                                        ("id", "status", "attempts",
-                                        "needs_human")}
+                                        "needs_human", "agent", "model",
+                                        "size")}
                                       for t in plan["tasks"]]})
         elif path == "/api/project/output":
             # one finished live stream, whole (the Live tab's ◀ ▶)
@@ -595,6 +613,12 @@ class Handler(BaseHTTPRequestHandler):
             state = dict(state)
             state.pop("run_started", None)
             self.send_json({"ok": True, "state": state})
+        elif path == "/api/project/assign":
+            # the owner's own choice of who does a task, on what, how big
+            given = {k: body[k] for k in ("agent", "model", "size", "skills")
+                     if k in body}
+            self.send_json({"ok": True, "task": eng.autopilot_assign(
+                text("slug").lower(), text("id"), via="ui", **given)})
         elif path in ("/api/approve-task", "/api/skip-task"):
             # the owner's answer on a task that waits for them
             done = eng.autopilot_decide(

@@ -308,6 +308,7 @@ function render() {
         'Either way the goal is audited against the requirements first.'),
       toggle('autopilot_refine', 'Review & refine', 'when the goal is met, read the whole codebase and refine it without changing what it does'),
       toggle('autopilot_edits', 'Change files by edits', 'a task sends only the lines that change, not the whole file again — far less writing, and a file too long for the model\'s window can still be changed'),
+      text('output_skills', 'Skills that shape the output', 'Know-how about how a piece of work is written rather than what it is about. The planner is always offered the ones that are installed and may load one on a task where less should be written; a task\'s skills are yours to change on its project\'s Team tab. Comma-separated; they come with aria install-skills.', 'ponytail, ponytail-review, code-simplification'),
       choice('autopilot_checks', 'Run the project\'s tests', [
         ['sandbox', 'after every code change, in a sandbox'],
         ['direct', 'after every code change, without a sandbox'],
