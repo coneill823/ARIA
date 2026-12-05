@@ -20,8 +20,14 @@ Steering the mock from a test: put a marker in a task title —
   [slow]         the answer starts only after MOCK_SLOW_SECONDS (default 6),
                  like a model that is busy with something else
   [syntaxerror]  the first attempt writes Python that does not parse
+  [badedit]      the first attempt changes a file with an edit whose SEARCH
+                 lines are not in it
+  [wholefile]    a change to an existing file arrives as the whole file,
+                 whatever the prompt offers
 Environment:
   MOCK_BATCHES   how many build batches the planner offers (default 2)
+  MOCK_MARK      put markers on planned tasks by their id: "f:[badedit]"
+                 (comma-separated; the ids are a–f, as plan_batch has them)
   MOCK_DELAY     seconds between streamed chunks (default 0)
   MOCK_GATE      the first batch also holds a task marked needs_human and
                  one that depends on it ("all": every task of that batch
@@ -50,6 +56,19 @@ Environment:
                  which takes no num_ctx from the request
   MOCK_NO_THINK_SWITCH  answer a request that carries "think" with HTTP
                  400, like a server too old to know the word
+  MOCK_THINK_LEVELS  the models reason at levels and cannot be switched off
+                 (gpt-oss: "low,medium,high") — /api/show says so, a level
+                 sets how much is reasoned, and "think": false is ignored
+  MOCK_RAMBLE    pad every answer with this many tokens of filler — prose
+                 gets a long tail, JSON a long "notes" field in front — the
+                 way a model does that was never told to be brief. With
+                 the rule A.R.I.A. adds to the system prompt ("OUTPUT
+                 RULES"), only a tenth of it: a model that half listens.
+  MOCK_NO_SHOW   /api/show answers 404, like a server that predates it
+
+An answer is stopped at the request's limit (num_predict; max_tokens on the
+OpenAI side) when that limit is a deliberate one — lower than the room the
+window leaves — and ends with done_reason "length", as a real server's does.
 """
 
 import json
@@ -84,6 +103,10 @@ BATCHES = int(os.environ.get("MOCK_BATCHES", "2") or 2)
 LOAD_SECONDS = float(os.environ.get("MOCK_LOAD_SECONDS", "0") or 0)
 THINKING = int(os.environ.get("MOCK_THINKING", "0") or 0)
 WINDOW = int(os.environ.get("MOCK_WINDOW", "0") or 0)
+LEVELS = [v for v in os.environ.get("MOCK_THINK_LEVELS", "").split(",") if v]
+RAMBLE = int(os.environ.get("MOCK_RAMBLE", "0") or 0)
+FILLER = ("To elaborate a little further on this, it is worth restating "
+          "the point above in other words. ")
 STARTED = time.time()
 CHARS_PER_TOKEN = 3.5           # the mock's "tokenizer"
 MUSING = ("Let me think about what is being asked here, what already "
@@ -101,13 +124,23 @@ def fit(prompt_chars, text, window, limit, think):
     read = int(prompt_chars / CHARS_PER_TOKEN) + 1
     if not THINKING:
         wrote = tokens(text)
+        if limit and wrote > int(limit) \
+                and (not window or int(limit) < window - read):
+            # a stop the caller set on purpose (not the room its window
+            # leaves): the answer ends there
+            return ("", text[:int(int(limit) * CHARS_PER_TOKEN)], "length",
+                    read, int(limit))
         if window:                      # an ordinary model: it simply fits
             read = min(read, max(0, window - wrote - 1))
         return "", text, "stop", read, wrote
     room = max(0, window - read) if window else 10 ** 9
     if limit:
         room = min(room, int(limit))
-    mused = min(THINKING, room) if think else 0
+    if LEVELS:                          # reasons at levels, never not at all
+        share = {"low": 4, "medium": 2, "high": 1}.get(think, 2)
+        mused = min(THINKING // share, room)
+    else:
+        mused = min(THINKING, room) if think is not False else 0
     reasoning = (MUSING * (mused * 4 // len(MUSING) + 1))[:mused * 4]
     left = room - mused
     want = tokens(text)
@@ -115,6 +148,16 @@ def fit(prompt_chars, text, window, limit, think):
         return reasoning, text, "stop", read, mused + want
     cut = text[:int(left * CHARS_PER_TOKEN)]
     return reasoning, cut, "length", read, mused + left
+
+
+def ramble(text, system):
+    """The answer the way a model writes it that was never told to be
+    brief — and a tenth as bad once it has been."""
+    n = RAMBLE // 10 if "OUTPUT RULES" in system else RAMBLE
+    filler = (FILLER * (n * 4 // len(FILLER) + 1))[:int(n * CHARS_PER_TOKEN)]
+    if text.lstrip().startswith("{"):
+        return '{"notes": "' + filler + '", ' + text.lstrip()[1:]
+    return text.rstrip() + "\n\n" + filler + "\n"
 
 
 def _slug(text, default="project"):
@@ -349,6 +392,16 @@ def plan_batch(prompt):
     marker = os.environ.get("MOCK_TITLE_MARKER", "")
     if marker and n == 0:
         tasks[1]["title"] += " " + marker
+    for mark in os.environ.get("MOCK_MARK", "").split(","):
+        tid, _, what = mark.partition(":")
+        for t in tasks:
+            if what and t["id"] == tid.strip():
+                t["title"] += " " + what.strip()
+    if os.environ.get("MOCK_SIZES"):         # a planner that sizes its tasks
+        for t in tasks:
+            t["size"] = {"a": "medium", "b": "medium", "c": "small",
+                         "d": "small", "e": "small", "f": "small"}.get(
+                             t["id"], "medium")
     if os.environ.get("MOCK_GATE") and n == 0:
         tasks += [
             {"id": "h", "title": "Choose the paid data provider",
@@ -495,6 +548,20 @@ def refinement(prompt, title):
     STATE["attempts"][key] = attempt = STATE["attempts"].get(key, 0) + 1
     count = "len(items) + 1" if os.environ.get("MOCK_REFINE_BREAKS") \
         and attempt == 1 else "len(items)"
+    doc = '    """Summarise the items it is given."""'
+    back = "    return {'count': len(items), 'items': list(items)}"
+    if "```edit:" in prompt and doc in prompt and back in prompt \
+            and "[wholefile]" not in title:
+        # the lines that change, not the file
+        pairs = [(doc, '    """Summarise the items it is given.\n\n'
+                       "    Returns a dict with 'count' (how many) and "
+                       "'items' (a list\n    copy of them).\n    \"\"\"")]
+        if count != "len(items)":
+            pairs.append((back, back.replace("len(items)", count)))
+        return ("```edit:src/core.py\n" + "\n".join(
+            f"<<<<<<< SEARCH\n{a}\n=======\n{b}\n>>>>>>> REPLACE"
+            for a, b in pairs) + "\n```\n\n## Notes\n\nExtended the "
+            "docstring of `run()`.\nNothing else changed; not run.\n")
     body = ('"""Core module."""\n\n\ndef run(items):\n'
             '    """Summarise the items it is given.\n\n'
             "    Returns a dict with 'count' (how many) and 'items' (a "
@@ -547,19 +614,28 @@ def task_output(prompt):
             + "\n", "```"
     else:
         existing = ""
-        m = re.search(rf"--- {re.escape(path)} ---\n(.*?)(?=\n--- |\n\n[A-Z]"
-                      r"{3,}|\Z)", prompt, re.S)
+        m = re.search(rf"--- {re.escape(path)}(?: \([^)\n]*\))? ---\n(.*?)"
+                      r"(?=\n--- |\n\n[A-Z]{3,}|\Z)", prompt, re.S)
         if m:
             existing = m.group(1).strip() + "\n\n"
         heading = "Troubleshooting" if "troubleshooting" in title.lower() \
             else ("Usage" if "command line" in title.lower()
                   or "usage" in title.lower() else title)
-        body = (existing + f"## {heading}\n\n" if existing
-                else f"# {title}\n\n") + (
+        section = (
             f"This document was produced for the task “{title}”.{cited}\n\n"
             "```bash\npython -m src.cli one two\n```\n\n"
             "- Inputs: a list of items\n- Outputs: a summary\n"
             "- Layout: `src/core.py`, `src/cli.py`, `tests/`\n")
+        if existing and "```edit:" in prompt and "[wholefile]" not in title:
+            # the file exists: only what is added to it
+            find = ("this line was never in the file\n"
+                    if "[badedit]" in title and attempt == 1 else "")
+            return (f"````edit:{path}\n<<<<<<< SEARCH\n{find}=======\n\n"
+                    f"## {heading}\n\n{section}>>>>>>> REPLACE\n````\n\n"
+                    f"## Notes\n\nAdded a {heading} section to `{path}`."
+                    f"\nNot checked against a run.{cited}\n")
+        body = (existing + f"## {heading}\n\n" if existing
+                else f"# {title}\n\n") + section
         fence = "````"
     return (f"Here is the finished work.\n\n{fence}file:{path}\n{body}"
             f"{fence}\n\n## Notes\n\nI wrote `{path}` as the task asked. "
@@ -709,6 +785,15 @@ class Handler(BaseHTTPRequestHandler):
         if bad_keep_alive(body.get("keep_alive")):
             return self._json({"error": bad_keep_alive(body["keep_alive"])},
                               400)
+        if self.path == "/api/show":
+            # what a model can do — whether it reasons, and how that is set
+            if os.environ.get("MOCK_NO_SHOW"):
+                return self._json({"error": "not found"}, 404)
+            facts = {"capabilities": ["completion"]
+                     + (["thinking"] if THINKING else [])}
+            if LEVELS and THINKING:
+                facts["thinking"] = {"values": LEVELS, "default": "medium"}
+            return self._json(facts)
         if self.path == "/api/generate":
             # without a prompt: keep_alive 0 is "let go of it", anything
             # else "load it now"
@@ -736,14 +821,27 @@ class Handler(BaseHTTPRequestHandler):
         if "think" in body and os.environ.get("MOCK_NO_THINK_SWITCH"):
             return self._json({"error": "json: unknown field \"think\""}, 400)
         text = reply_for(system, prompt)
+        if RAMBLE:
+            text = ramble(text, system)
         options = body.get("options") or {}
         ollama = self.path == "/api/chat"
         reasoning, text, ended, read, wrote = fit(
             sum(len(m.get("content") or "") for m in messages), text,
             int(options.get("num_ctx") or 0) if ollama else WINDOW,
-            options.get("num_predict") if ollama else 0,
-            body.get("think") is not False)
+            options.get("num_predict") if ollama else body.get("max_tokens"),
+            body.get("think"))
         STATE["calls"].append({"model": model, "system": system[:80],
+                               "rules": "OUTPUT RULES" in system,
+                               "skills": re.findall(
+                                   r"--- SKILL: ([\w.-]+) ---", system),
+                               # notes of the brain put before the model
+                               "notes": [a or b for a, b in re.findall(
+                                   r"^- (?:“(.+?)”|\[\[(.+?)\]\]): ",
+                                   system + "\n" + prompt, re.M)],
+                               "words": (re.findall(
+                                   r"At most (\d+) words", system) or [""])[-1],
+                               "max_tokens": body.get("max_tokens"),
+                               "wrote": wrote,
                                "num_ctx": options.get("num_ctx"),
                                "num_predict": options.get("num_predict"),
                                "think": body.get("think", "unset"),

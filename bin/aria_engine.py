@@ -16,6 +16,7 @@ loop lives in aria_autopilot, which builds on everything here.
 """
 
 import collections
+import contextlib
 import datetime
 import hashlib
 import json
@@ -36,6 +37,7 @@ from pathlib import Path
 
 import aria_brain
 import aria_garage
+import aria_graph
 import aria_git
 import aria_run
 import aria_voice
@@ -69,6 +71,7 @@ aria:
 
 
 # headings whose children are plain settings; headings read as a whole
+BREVITY = ("off", "lite", "full", "ultra")     # how much she writes: brief()
 CONTAINERS = ("aria", "models", "ollama")
 BLOCKS = ("backends", "backend_keys", "webhooks")
 
@@ -209,6 +212,27 @@ def config():
         # how a model that reasons before it answers (qwen3, deepseek-r1…)
         # is used on the everyday tiers: see thinking_for()
         "thinking": find("thinking", "auto").split(" #")[0].strip().lower(),
+        # how much she writes: see brief(). And whether a change to an
+        # existing file is sent as the changed part alone
+        "brevity": (lambda v: v if v in BREVITY else "full")(
+            find("brevity", "full").split(" #")[0].strip().lower()),
+        "autopilot_edits": flag("autopilot_edits", "true"),
+        # skills that are about how a piece of work is written, not what
+        # it is about: the planner is always offered the ones installed
+        "output_skills": [s.strip().lower() for s in find(
+            "output_skills", "ponytail, ponytail-review, "
+            "code-simplification").split(" #")[0].split(",") if s.strip()],
+        # which notes the map of her brain covers: her own folder in the
+        # vault ("aria"), or all of it, read only ("vault")
+        "brain_scope": (lambda v: v if v in ("aria", "vault") else "aria")(
+            find("brain_scope", "aria").split(" #")[0].strip().lower()),
+        # whose map that is: her own reading of the notes, or the graph
+        # graphify made of the vault, when there is one
+        "brain_source": (lambda v: v if v in ("aria", "graphify")
+                         else "aria")(
+            find("brain_source", "aria").split(" #")[0].strip().lower()),
+        # whether notes that bear on a question are put before the model
+        "brain_recall": flag("brain_recall", "true"),
         # the everyday model server: started when she starts, the quick
         # model loaded, and kept loaded this long between uses
         "ollama_autostart": flag("ollama_autostart", "true"),
@@ -410,14 +434,15 @@ class GenerationTimeout(RuntimeError):
 
 
 class ReplyCutOff(RuntimeError):
-    """The model ran out of room before it had finished: its window was
-    full of prompt, reasoning and answer, or it reached its output limit.
-    `reply` is what it had written, `thought` how many characters of
-    reasoning came before it."""
+    """The model was stopped before it had finished. `by` says by what:
+    "window" — its window was full of prompt, reasoning and answer — or
+    "budget" — it wrote past the limit set for this kind of answer (see
+    brief()). `reply` is what it had written, `thought` how many
+    characters of reasoning came before it."""
 
-    def __init__(self, message, reply="", thought=0):
+    def __init__(self, message, reply="", thought=0, by="window"):
         super().__init__(message)
-        self.reply, self.thought = reply, thought
+        self.reply, self.thought, self.by = reply, thought, by
 
 
 # What the last model call on this thread looked like — how fast it was,
@@ -433,9 +458,153 @@ def last_call():
 
 def _note_call(target, **facts):
     info = {"model": target.get("model", ""), "tier": target.get("tier", ""),
-            "at": time.time(), **facts}
+            "at": time.time(), **facts,
+            **(getattr(_CALL, "tag", None) or {})}   # whose call it was
     _CALL.info = info
     CALLS.append(info)
+    _written(info)
+
+
+@contextlib.contextmanager
+def tagged(**facts):
+    """Every model call made inside is recorded as belonging to these —
+    `project=`, `agent=` — so the output record can say who wrote what."""
+    before = getattr(_CALL, "tag", None)
+    _CALL.tag = {**(before or {}), **{k: v for k, v in facts.items() if v}}
+    try:
+        yield
+    finally:
+        _CALL.tag = before
+
+
+# ---------------------------------------------------------------- output
+#
+# What the models wrote, call by call: one line each in system/output.jsonl
+# (it never leaves the machine). "Is she writing less?" is a question the
+# owner should be able to answer from their own numbers — `aria output`,
+# Settings → Models — rather than from anyone's promise.
+
+OUTPUT_FILE = ROOT / "system" / "output.jsonl"
+OUTPUT_KEEP = 1_500_000             # bytes; the older half goes beyond this
+_OUTPUT_LOCK = threading.Lock()
+THOUGHT_CHARS = 3.6                 # characters of reasoning to a token
+
+
+def _written(info):
+    """Add one call to the record. Best effort: a full disk must never
+    fail the call that was being counted."""
+    if not info.get("tokens") and not info.get("thought"):
+        return
+    row = {"t": int(info["at"]), "kind": info.get("kind") or "other",
+           "model": info.get("model", ""), "level": info.get("level", ""),
+           "tokens": int(info.get("tokens") or 0),
+           "thought": int(info.get("thought") or 0),
+           "read": int(info.get("prompt_tokens") or 0),
+           "seconds": info.get("seconds", 0)}
+    if info.get("cut_off"):
+        row["cut"] = info.get("cut_by") or "window"
+    for key in ("agent", "project"):
+        if info.get(key):
+            row[key] = info[key]
+    try:
+        with _OUTPUT_LOCK:
+            if OUTPUT_FILE.is_file() \
+                    and OUTPUT_FILE.stat().st_size > OUTPUT_KEEP:
+                lines = OUTPUT_FILE.read_text(encoding="utf-8").splitlines()
+                OUTPUT_FILE.write_text(
+                    "\n".join(lines[len(lines) // 2:]) + "\n",
+                    encoding="utf-8")
+            with OUTPUT_FILE.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(row) + "\n")
+    except OSError:
+        pass
+
+
+def output_rows(days=0):
+    """The recorded calls, oldest first — of the last `days` (0: all)."""
+    rows = []
+    since = time.time() - days * 86400 if days else 0
+    try:
+        for line in OUTPUT_FILE.read_text(encoding="utf-8").splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and row.get("t", 0) >= since:
+                rows.append(row)
+    except OSError:
+        pass
+    return rows
+
+
+def _output_sum(rows):
+    tokens = sum(r.get("tokens", 0) for r in rows)
+    thought = int(sum(r.get("thought", 0) for r in rows) / THOUGHT_CHARS)
+    # servers that do not count reasoning as written tokens: add it on
+    whole = max(tokens, thought)
+    return {"calls": len(rows), "tokens": whole,
+            "thought": min(thought, whole),
+            "seconds": round(sum(r.get("seconds", 0) for r in rows)),
+            "cut": sum(1 for r in rows if r.get("cut")),
+            "per_call": round(whole / len(rows)) if rows else 0}
+
+
+def output_report(days=7, project=""):
+    """What was written in the last `days` (0: ever) — by everything, or
+    for one project: in all, by kind of call, by brevity level and by
+    agent — tokens, how many of them were reasoning, and how often an
+    answer met its limit."""
+    rows = [r for r in output_rows(days)
+            if not project or r.get("project") == project]
+
+    def by(key):
+        groups = {}
+        for r in rows:
+            groups.setdefault(r.get(key) or "", []).append(r)
+        out = [dict(_output_sum(g), name=name) for name, g in groups.items()
+               if name]
+        return sorted(out, key=lambda r: -r["tokens"])
+
+    return {"days": days, "total": _output_sum(rows), "kinds": by("kind"),
+            "levels": by("level"), "agents": by("agent"),
+            "models": by("model")}
+
+
+def output_text(days=7, project=""):
+    """The same, as a person would say it."""
+    rep = output_report(days, project)
+    tot = rep["total"]
+    when = f"the last {days} days" if days else "all the time on record"
+    if not tot["calls"]:
+        return (f"Nothing was written in {when}"
+                + (f" for {project}" if project else "")
+                + " — the record starts with the next model call.")
+    share = round(100 * tot["thought"] / tot["tokens"]) if tot["tokens"] else 0
+    lines = [f"{when[0].upper() + when[1:]}"
+             + (f", {project}" if project else "")
+             + f": {tot['calls']} calls wrote about "
+             f"{tot['tokens']:,} tokens ({share}% of it reasoning) in "
+             f"{_spoken_time(tot['seconds'])} — {tot['per_call']:,} a call."
+             + (f" {tot['cut']} met their limit." if tot["cut"] else "")]
+    for title, rows in (("kind", rep["kinds"]), ("agent", rep["agents"])):
+        if not rows:
+            continue
+        lines.append("")
+        lines.append(f"{title:<12} {'calls':>6} {'tokens':>9} {'a call':>7} "
+                     f"{'reasoning':>10} {'limit met':>10}")
+        for r in rows:
+            share = round(100 * r["thought"] / r["tokens"]) \
+                if r["tokens"] else 0
+            lines.append(
+                f"{r['name'][:12]:<12} {r['calls']:>6} {r['tokens']:>9,} "
+                f"{r['per_call']:>7,} {str(share) + '%':>10} "
+                f"{r['cut'] or '':>10}")
+    if len(rep["levels"]) > 1:
+        lines.append("")
+        lines.append("by brevity level: " + "; ".join(
+            f"{r['name']} — {r['per_call']:,} tokens a call over "
+            f"{r['calls']} calls" for r in rep["levels"]))
+    return "\n".join(lines)
 
 
 # A model's reasoning as it streams. It is shown (the Live tab, a "thinking"
@@ -506,7 +675,8 @@ def parse_json_reply(reply):
 
 
 def chat_stream(target, prompt, system=None, force_json=False, on_token=None,
-                timeout=3600, max_seconds=0, think=None, on_thought=None):
+                timeout=3600, max_seconds=0, think=None, on_thought=None,
+                kind="", words=None, budget=None):
     """Single-prompt convenience wrapper around chat_messages."""
     messages = []
     if system:
@@ -515,7 +685,8 @@ def chat_stream(target, prompt, system=None, force_json=False, on_token=None,
     return chat_messages(target, messages, force_json=force_json,
                          on_token=on_token, timeout=timeout,
                          max_seconds=max_seconds, think=think,
-                         on_thought=on_thought)
+                         on_thought=on_thought, kind=kind, words=words,
+                         budget=budget)
 
 
 CHARS_PER_TOKEN = 3.2    # how prompts are sized; low for prose, fair for code
@@ -523,7 +694,208 @@ THINK_ROOM = 4000        # tokens a reasoning model needs beyond its prompt
                          # to think AND still answer
 
 
-def thinking_for(target, messages, cfg=None):
+# ---------------------------------------------------------------- brevity
+#
+# Every word a local model writes is paid for in time: on the owner's
+# machine a page of prose is minutes, and reasoning that fills the screen
+# before a one-line verdict is minutes more. So each kind of call says how
+# long its answer may be, the model is told so in two lines, and a limit
+# stands behind the telling in case it does not listen.
+#
+# The principle — the smallest answer that fully does the job, and never
+# at the price of being right — is ponytail's
+# (github.com/dietrichgebert/ponytail, MIT). The rule here is far shorter
+# than its prompt on purpose: its own measurements on a small local model
+# show a long prompt costing time without changing what gets written.
+#
+#   kind: (words an answer may run to — None where the prompt gives the
+#          form itself: JSON, a number of sentences, a task's deliverable;
+#          tokens it is stopped at, the backstop behind the words;
+#          whether reasoning before the answer pays for itself)
+KINDS = {
+    "triage":   (None, 260, False),
+    "queries":  (None, 180, False),
+    "chat":     (None, 400, False),
+    "answer":   (None, 480, False),
+    "page":     (None, 560, False),
+    "memory":   (350, 1400, False),
+    "summary":  (170, 700, False),
+    "verify":   (None, 400, True),
+    "audit":    (None, 900, True),
+    "review":   (None, 1600, True),
+    "roadmap":  (None, 2600, True),
+    "plan":     (None, 4000, True),
+    "assess":   (320, 1400, False),
+    "actions":  (None, 3200, False),
+    "research": (500, 2200, False),
+    "proposal": (600, 2600, False),
+    "business": (None, None, False),    # a section at a time: its caller's
+    "task":     (None, None, True),     # the agent's own contract
+}
+# kinds whose prompt already carries the number brief() gives them
+_OWN_LIMIT = ("memory", "summary", "business")
+# at "ultra" only what a project stands on is reasoned about first
+_ULTRA_REASONS = ("plan", "roadmap", "task", "review")
+_CAP_SCALE = {"lite": 1.5, "full": 1.0, "ultra": 0.6}
+
+
+def brief(kind, cfg=None, words=None, tokens=None, as_json=False):
+    """How long an answer of this kind may be, and how it is told so:
+    {"level", "words", "tokens", "rule", "reasons"}.
+
+    `words` is the length it is asked to stay within and `tokens` the
+    point at which it is stopped (None: no limit). `rule` is the text
+    that goes at the end of its system prompt. `reasons` says whether a
+    model that can reason first should, on this kind of call. `words`
+    and `tokens` given here replace the kind's own — a task brings its
+    agent's.
+
+    The levels (setting `brevity`):
+      off    nothing is added and nothing is limited
+      lite   the rule; limits half as wide again
+      full   the rule and the limits; documents are written without
+             reasoning first — writing them is the reasoning
+      ultra  word limits and stops at six tenths; only planning, tasks
+             and code review reason first"""
+    level = (cfg or config()).get("brevity", "full")
+    base_words, base_tokens, reasons = KINDS.get(kind, (None, None, True))
+    own_stop = tokens is None       # a stop the caller sized is kept as is
+    words = base_words if words is None else (words or None)
+    tokens = base_tokens if tokens is None else (tokens or None)
+    if words and level == "ultra":
+        words = max(20, int(round(words * 0.6 / 10.0)) * 10)
+    if level == "off" or not kind:
+        return {"level": level, "words": words, "tokens": None, "rule": "",
+                "reasons": True}
+    if tokens and own_stop and (level == "lite" or base_words):
+        # (at "ultra" a stop shrinks only where the words it stands
+        # behind shrink too: JSON is as long as its format makes it)
+        tokens = max(96, int(tokens * _CAP_SCALE[level]))
+    if level == "lite":
+        reasons = True
+    elif level == "ultra":
+        reasons = reasons and kind in _ULTRA_REASONS
+    lines = ["OUTPUT RULES — this machine is slow, and every word costs "
+             "time:"]
+    if as_json:
+        lines.append("- Only the JSON. Text inside it is short: one "
+                     "sentence a field unless the format asks for more.")
+    else:
+        lines.append("- Give only what was asked for, in the form asked "
+                     "for. No preamble, no restating of the task, no "
+                     "closing remarks, no offer of more.")
+        if words and kind not in _OWN_LIMIT:
+            lines.append(f"- At most {words} words. Shorter is better "
+                         "when it is complete.")
+    if level == "ultra":
+        lines.append("- No hedging and no filler words.")
+    return {"level": level, "words": words, "tokens": tokens,
+            "rule": "\n".join(lines), "reasons": reasons}
+
+
+def _ruled(messages, rule):
+    """The messages with `rule` at the end of the system prompt — where a
+    small model weighs it most."""
+    if not rule:
+        return messages
+    out, done = [], False
+    for m in messages:
+        if not done and m.get("role") == "system" \
+                and isinstance(m.get("content"), str):
+            m = dict(m, content=m["content"].rstrip() + "\n\n" + rule)
+            done = True
+        out.append(m)
+    return out if done else [{"role": "system", "content": rule}] + out
+
+
+_KIND_SAYS = {"triage": "a triage verdict", "queries": "search queries",
+              "chat": "a chat reply", "answer": "an answer from the web",
+              "page": "a page summary", "memory": "the project memory",
+              "summary": "a report summary", "verify": "a verdict",
+              "audit": "an audit", "review": "a code review",
+              "roadmap": "a roadmap", "plan": "a plan",
+              "assess": "an assessment", "actions": "the action list",
+              "research": "research notes", "proposal": "a proposed plan",
+              "business": "a business-plan section", "task": "a task"}
+
+
+def _kind_says(kind):
+    return _KIND_SAYS.get(kind, "this answer")
+
+
+def _to_last_stop(text):
+    """A reply that was stopped at its limit, back to the last sentence or
+    line that is whole: half a sentence is noise."""
+    text = (text or "").rstrip()
+    if not text or text[-1] in ".!?:)`\"”":
+        return text
+    at = max(text.rfind(mark) for mark in (". ", ".\n", "! ", "? ", "\n"))
+    if at <= len(text) * 0.4:
+        return text
+    text = text[:at + 1].rstrip()
+    while "\n" in text and text.rsplit("\n", 1)[1].lstrip().startswith("#"):
+        text = text.rsplit("\n", 1)[0].rstrip()   # a heading over nothing
+    return text
+
+
+# What a model on Ollama can do, as /api/show tells it: whether it reasons
+# before it answers, and whether that is a switch or a set of levels
+# (gpt-oss: low, medium, high — it cannot be switched off).
+_SHOW = {}                           # (url, model) -> (asked at, facts)
+_SHOW_LOCK = threading.Lock()
+
+
+def model_facts(target):
+    """{"thinks": True|False|None, "levels": [...]} for an Ollama model —
+    asked once and remembered; {} facts when the server will not say."""
+    key = (target.get("url", ""), target.get("model", ""))
+    with _SHOW_LOCK:
+        hit = _SHOW.get(key)
+        if hit and (hit[1].get("known") or time.time() - hit[0] < 300):
+            return hit[1]
+    facts = {"thinks": None, "levels": [], "known": False}
+    try:
+        req = urllib.request.Request(
+            key[0] + "/api/show", data=json.dumps({"model": key[1]}).encode(),
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        caps = data.get("capabilities")
+        if isinstance(caps, list):
+            facts["thinks"] = "thinking" in caps
+        values = (data.get("thinking") or {}).get("values") \
+            if isinstance(data.get("thinking"), dict) else None
+        if isinstance(values, list):
+            facts["levels"] = [v for v in values if isinstance(v, str)]
+            if values == [False]:
+                facts["thinks"] = False
+            elif False not in values and facts["levels"]:
+                facts["no_off"] = True
+        facts["known"] = True
+    except Exception:
+        pass
+    with _SHOW_LOCK:
+        _SHOW[key] = (time.time(), facts)
+    return facts
+
+
+def _least_thinking(target):
+    """What to send as "think" for the answer alone: False where a model
+    takes the switch, its lowest level where it only has levels. gpt-oss
+    is known by name too: older servers do not list its levels, and it
+    ignores the switch."""
+    facts = model_facts(target)
+    levels = facts.get("levels") or []
+    name = target.get("model", "").rsplit("/", 1)[-1].lower()
+    if facts.get("no_off") or (not levels and name.startswith("gpt-oss")):
+        for low in ("minimal", "low"):
+            if low in levels:
+                return low
+        return levels[0] if levels else "low"
+    return False
+
+
+def thinking_for(target, messages, cfg=None, kind=""):
     """Should a model that can "think" — reason at length before it
     answers, as qwen3 and deepseek-r1 do — think on this call? None leaves
     it to the model; False asks for the answer directly.
@@ -535,6 +907,8 @@ def thinking_for(target, messages, cfg=None):
       - the quick tier never reasons — triage, chat and summaries have to
         be quick, and a chat that thinks for a minute before its first
         word looks like a chat that hangs;
+      - a kind of call whose answer is short or is itself the reasoning
+        (see brief()) does not reason, whichever model serves it;
       - the smart tier reasons when its window has room for it — give her
         a bigger window (context_tokens) and she thinks more;
       - the deep tier, a model you name yourself and the giants are left
@@ -543,10 +917,14 @@ def thinking_for(target, messages, cfg=None):
     for the answer alone."""
     if target.get("kind", "ollama") != "ollama" or target.get("giant"):
         return None                 # only Ollama takes the instruction
-    mode = (cfg or config()).get("thinking", "auto")
+    cfg = cfg or config()
+    mode = cfg.get("thinking", "auto")
     if mode == "always":
         return None
     if mode == "never" or target.get("tier") == "fast":
+        return False
+    if kind and target.get("tier") in ("smart", "fast") \
+            and not brief(kind, cfg)["reasons"]:
         return False
     if target.get("tier") == "smart":
         window = int(target.get("num_ctx") or 0)
@@ -558,7 +936,8 @@ def thinking_for(target, messages, cfg=None):
 
 
 def chat_messages(target, messages, force_json=False, on_token=None,
-                  timeout=3600, max_seconds=0, think=None, on_thought=None):
+                  timeout=3600, max_seconds=0, think=None, on_thought=None,
+                  kind="", words=None, budget=None):
     """Stream a chat completion from the target backend; returns the full
     reply text. `target` comes from resolve_tier() — a legacy config dict
     (url+model, no kind) is treated as Ollama. `timeout` is how long the
@@ -567,32 +946,65 @@ def chat_messages(target, messages, force_json=False, on_token=None,
     reasoning model for the answer alone. `on_thought` receives a model's
     reasoning as it streams (it is never part of the reply).
 
+    `kind` names what sort of answer this is (see KINDS): it brings the
+    output rule that is added to the system prompt, the limit the answer
+    is stopped at, and whether reasoning first is worth its time. `words`
+    and `budget` (tokens; 0 = none) replace the kind's own.
+
     A reply that is cut off because the model's reasoning filled its
     window is asked for again, for the answer alone. One that is cut off
     all the same comes back as far as it got (last_call() says so) — or,
-    for JSON, raises ReplyCutOff: half a JSON object is no answer."""
+    for JSON, raises ReplyCutOff: half a JSON object is no answer. JSON
+    that ran past its limit is asked for once more without one: the limit
+    is a guess at how long a whole answer is, never a reason to lose it."""
     deadline = time.time() + max_seconds if max_seconds else 0
+    how = brief(kind, None, words=words, tokens=budget, as_json=force_json)
+    messages = _ruled(messages, how["rule"])
+    said = {"kind": kind, "level": how["level"] if kind else ""}
 
     def call(target, think):
+        ollama = target.get("kind", "ollama") == "ollama"
+        # a giant writes a word or two a second and cannot be told not to
+        # reason: an answer stopped short there is an hour lost — no limit
+        limit = 0 if target.get("giant") else int(how["tokens"] or 0)
         try:
             return _chat_call(target, messages, force_json, on_token,
-                              timeout, deadline, think, on_thought)
-        except ReplyCutOff as cut:
-            if cut.thought and think is not False \
-                    and target.get("kind", "ollama") == "ollama":
-                note = (f"{target['model']} reasoned until its window was "
-                        "full — asking again for the answer alone")
+                              timeout, deadline, think, on_thought, limit,
+                              said)
+        except ReplyCutOff as first:
+            cut = first
+            if cut.thought and think is not False and ollama:
+                note = (f"{target['model']} reasoned until its "
+                        + ("limit was reached" if cut.by == "budget"
+                           else "window was full")
+                        + " — asking again for the answer alone")
                 _garage_note(note)
                 if on_token:
                     on_token(f"\n\n[{note}]\n\n")
                 try:
                     return _chat_call(target, messages, force_json, on_token,
-                                      timeout, deadline, False, on_thought)
+                                      timeout, deadline, False, on_thought,
+                                      limit, said)
+                except ReplyCutOff as again:
+                    cut = again
+            if force_json and cut.by == "budget":
+                note = (f"{target['model']} wrote past the {limit} tokens "
+                        f"set for {_kind_says(kind)} — asking once more "
+                        "without the limit")
+                _garage_note(note)
+                if on_token:
+                    on_token(f"\n\n[{note}]\n\n")
+                try:
+                    return _chat_call(target, messages, force_json, on_token,
+                                      timeout, deadline,
+                                      False if ollama else think, on_thought,
+                                      0, said)
                 except ReplyCutOff as again:
                     cut = again
             if force_json:
                 raise cut
-            return cut.reply
+            return _to_last_stop(cut.reply) if cut.by == "budget" \
+                else cut.reply
 
     if target.get("giant"):
         # a giant: started (and others unloaded) on demand, and held so it
@@ -610,7 +1022,7 @@ def chat_messages(target, messages, force_json=False, on_token=None,
     if not target.get("giant") and target.get("kind", "ollama") == "ollama":
         _free_for_everyday(target)
     if think is None:
-        think = thinking_for(target, messages)
+        think = thinking_for(target, messages, kind=kind)
     try:
         return call(target, think)
     except BackendDown:
@@ -1074,13 +1486,16 @@ def _garage_note(text):
 
 
 def _chat_call(target, messages, force_json, on_token, timeout, deadline,
-               think=None, on_thought=None):
+               think=None, on_thought=None, limit=0, said=None):
+    """One request. `limit` is the most tokens the answer may take (0:
+    as many as the window has room for); `said` is noted with the call."""
     try:
         if target.get("kind", "ollama") == "openai":
             return _openai_stream(target, messages, force_json, on_token,
-                                  timeout, deadline, on_thought)
+                                  timeout, deadline, on_thought, limit, said)
         return _ollama_stream(target, messages, force_json, on_token,
-                              timeout, deadline, think, on_thought)
+                              timeout, deadline, think, on_thought, limit,
+                              said)
     except urllib.error.HTTPError as exc:
         detail = ""
         try:
@@ -1091,7 +1506,8 @@ def _chat_call(target, messages, force_json, on_token, timeout, deadline,
             # a server or model that will not take the instruction: ask
             # the way it has always been asked
             return _chat_call(target, messages, force_json, on_token,
-                              timeout, deadline, None, on_thought)
+                              timeout, deadline, None, on_thought, limit,
+                              said)
         if exc.code >= 500 or (exc.code == 503 and target.get("giant")):
             raise BackendDown(f"{target['model']}: HTTP {exc.code} {detail}")
         raise RuntimeError(f"{target['model']}: HTTP {exc.code} {detail}")
@@ -1104,11 +1520,12 @@ def _chat_call(target, messages, force_json, on_token, timeout, deadline,
 
 
 def _ollama_stream(target, messages, force_json, on_token, timeout, deadline,
-                   think=None, on_thought=None):
+                   think=None, on_thought=None, limit=0, said=None):
     body = {"model": target["model"], "stream": True, "messages": messages}
     if force_json:
         body["format"] = "json"
     window = int(target.get("num_ctx") or 0)
+    options, room = {}, 0
     if window:
         # Without num_ctx Ollama silently truncates long prompts to its
         # small default window — fatal for a planner reading project state.
@@ -1119,10 +1536,26 @@ def _ollama_stream(target, messages, force_json, on_token, timeout, deadline,
         # would have fitted is never cut.)
         chars = sum(len(m.get("content") or "") for m in messages
                     if isinstance(m.get("content"), str))
-        body["options"] = {"num_ctx": window,
-                           "num_predict": max(256, window - int(chars / 4.5))}
+        room = max(256, window - int(chars / 4.5))
+        options["num_ctx"] = window
+    # The limit for this kind of answer (brief()). A model that reasons
+    # first writes its reasoning inside the same limit, so it is given
+    # room for both; one that is known not to reason is not.
+    # (What is sent as "think" for the answer alone: False, or the lowest
+    # level of a model that cannot be switched off — which then still
+    # reasons, a little.)
+    quiet = _least_thinking(target) if think is False else None
+    cap = int(limit or 0)
+    if cap and quiet is not False \
+            and model_facts(target).get("thinks") is not False:
+        cap += THINK_ROOM
+    if room or cap:
+        options["num_predict"] = min(room, cap) if room and cap \
+            else room or cap
+    if options:
+        body["options"] = options
     if think is False:
-        body["think"] = False       # a reasoning model: the answer alone
+        body["think"] = quiet
     if target.get("keep_alive") is not None:
         # stay loaded between uses: a chat half an hour apart should not
         # wait for the model to be read from disk again
@@ -1163,13 +1596,23 @@ def _ollama_stream(target, messages, force_json, on_token, timeout, deadline,
     read, wrote = (int(last.get("prompt_eval_count") or 0),
                    int(last.get("eval_count") or 0))
     took = float(last.get("eval_duration") or 0) / 1e9
-    cut = last.get("done_reason") == "length" \
-        or bool(window and read and read + wrote >= window)
+    full = bool(window and read and read + wrote >= window)
+    cut = last.get("done_reason") == "length" or full
+    # stopped by the limit for this kind of answer, not by the window
+    by = "budget" if cut and not full and cap \
+        and options.get("num_predict") == cap and wrote >= cap - 1 \
+        else "window"
     _note_call(target, think=think, thought=thought, cut_off=cut,
+               cut_by=by if cut else "", limit=cap,
                prompt_tokens=read, tokens=wrote,
                seconds=round(time.time() - t0, 1),
                rate=round(wrote / took, 1) if took and wrote else 0,
-               window=window)
+               window=window, **(said or {}))
+    if cut and by == "budget":
+        raise ReplyCutOff(
+            f"{target['model']} wrote past the {cap} tokens set for "
+            f"{_kind_says((said or {}).get('kind'))}", reply, thought,
+            by="budget")
     if cut:
         raise ReplyCutOff(
             f"{target['model']} ran out of room — its window of "
@@ -1181,12 +1624,18 @@ def _ollama_stream(target, messages, force_json, on_token, timeout, deadline,
 
 
 def _openai_stream(target, messages, force_json=False, on_token=None,
-                   timeout=3600, deadline=0, on_thought=None):
+                   timeout=3600, deadline=0, on_thought=None, limit=0,
+                   said=None):
     """Streaming client for any OpenAI-compatible server (llama.cpp
     llama-server, LM Studio, vLLM...)."""
     body = {"model": target["model"], "stream": True, "messages": messages}
     if force_json:
         body["response_format"] = {"type": "json_object"}
+    # these servers do not say whether a model reasons first, and it
+    # cannot be switched off from here: the limit leaves room for it
+    cap = int(limit or 0) + THINK_ROOM if limit else 0
+    if cap:
+        body["max_tokens"] = cap
     req = urllib.request.Request(
         target["url"].rstrip("/") + "/v1/chat/completions",
         data=json.dumps(body).encode(),
@@ -1220,12 +1669,23 @@ def _openai_stream(target, messages, force_json=False, on_token=None,
                 raise GenerationTimeout(
                     f"{target['model']} ran past its time limit")
     reply = "".join(parts)
+    wrote = int(timings.get("predicted_n") or 0)
+    # a server that does not count for us: the reply's own length will do
+    wrote = wrote or int((len(reply) + thought) / CHARS_PER_TOKEN)
+    by = "budget" if ended == "length" and cap and wrote >= cap * 0.9 \
+        else "window"
     _note_call(target, think=None, thought=thought, cut_off=ended == "length",
+               cut_by=by if ended == "length" else "", limit=cap,
                prompt_tokens=int(timings.get("prompt_n") or 0),
-               tokens=int(timings.get("predicted_n") or 0),
+               tokens=wrote,
                seconds=round(time.time() - t0, 1),
                rate=round(float(timings.get("predicted_per_second") or 0), 1),
-               window=0)
+               window=0, **(said or {}))
+    if ended == "length" and by == "budget":
+        raise ReplyCutOff(
+            f"{target['model']} wrote past the {cap} tokens set for "
+            f"{_kind_says((said or {}).get('kind'))}", reply, thought,
+            by="budget")
     if ended == "length":
         raise ReplyCutOff(
             f"{target['model']} ran out of room — its window was full "
@@ -1235,10 +1695,12 @@ def _openai_stream(target, messages, force_json=False, on_token=None,
     return reply
 
 
-def ask_json(target, prompt, system, on_token=None, timeout=3600, tries=2):
+def ask_json(target, prompt, system, on_token=None, timeout=3600, tries=2,
+             kind=""):
     """Ask for JSON and get a parsed value back. A reply that is not JSON
     — or that was cut off before it was whole — is asked for once more,
-    this time for the answer alone, with no reasoning first."""
+    this time for the answer alone, with no reasoning first. `kind` is
+    what sort of answer it is (see brief())."""
     last, cut = "", None
     for attempt in range(tries):
         try:
@@ -1247,7 +1709,7 @@ def ask_json(target, prompt, system, on_token=None, timeout=3600, tries=2):
                 prompt + "\n\nYour previous reply was not valid JSON. "
                          "Reply with ONLY the JSON object, nothing else.",
                 system, force_json=True, on_token=on_token, timeout=timeout,
-                think=None if attempt == 0 else False)
+                think=None if attempt == 0 else False, kind=kind)
             cut = None
             data = parse_json_reply(last)
         except ReplyCutOff as exc:
@@ -1261,6 +1723,8 @@ def ask_json(target, prompt, system, on_token=None, timeout=3600, tries=2):
                 data = None
         if data is not None:
             return data
+    if cut is not None and cut.by == "budget":
+        raise ValueError(f"{cut}, and what it wrote was not JSON")
     if cut is not None:
         raise ValueError(
             f"{cut} — the reply did not fit. Raise the context window "
@@ -1410,7 +1874,7 @@ Respond with ONLY a JSON object, no other text:
 
 def classify(target, body, on_token=None):
     data = ask_json(target, "Classify this note:\n\n" + body.strip(),
-                    TRIAGE_SYSTEM, on_token=on_token)
+                    TRIAGE_SYSTEM, on_token=on_token, kind="triage")
     if not isinstance(data, dict) or data.get("type") not in CATEGORIES:
         got = data.get("type") if isinstance(data, dict) else data
         raise ValueError(f"model returned unknown type {got!r}")
@@ -1615,7 +2079,7 @@ def search_queries(question, limit=3):
     try:
         data = ask_json(resolve_tier("fast"),
                         "Research need:\n" + clip(question.strip(), 1500),
-                        QUERY_SYSTEM, timeout=120, tries=1)
+                        QUERY_SYSTEM, timeout=120, tries=1, kind="queries")
         queries = [" ".join(str(q).split())[:120]
                    for q in (data.get("queries") or []) if str(q).strip()]
     except Exception:
@@ -1706,7 +2170,7 @@ def answer_with_web(question, on_token=None, emit=None):
     text = chat_stream(
         resolve_tier("fast", cfg),
         f"Question: {question}\n\nRESEARCH MATERIAL\n{found['block']}",
-        WEB_ANSWER_SYSTEM, on_token=on_token, timeout=600)
+        WEB_ANSWER_SYSTEM, on_token=on_token, timeout=600, kind="answer")
     return {"text": strip_think(text), "sources": found["sources"]}
 
 
@@ -1723,7 +2187,7 @@ def summarize_page(url, on_token=None):
         resolve_tier("fast", cfg),
         f"{aria_web.UNTRUSTED_NOTE}\n\nURL: {page['url']}\n"
         f"Title: {page['title']}\n\n{page['text']}",
-        PAGE_SUMMARY_SYSTEM, on_token=on_token, timeout=600)
+        PAGE_SUMMARY_SYSTEM, on_token=on_token, timeout=600, kind="page")
     return {"text": strip_think(text),
             "sources": [{"title": page["title"] or page["url"],
                          "url": page["url"]}]}
@@ -1812,11 +2276,28 @@ def develop_run(emit, slugs=None):
                 research_prompt = RESEARCH_PROMPT + body.strip()
                 disclaimer = RESEARCH_DISCLAIMER
                 thinking = "recalling prior art (unverified — no web sources)"
+            # … and on what the owner has already written down about it:
+            # looked up by their own words, not the note's scaffolding
+            # (an idea is a longer text than a question, so a note scores
+            # lower against it: the bar is set a little lower)
+            notes = brain_recall(excerpt(body, 4000) or body, k=3,
+                                 floor=0.2, skip_slug=slug, wait=True)
+            if notes:
+                research_prompt += (
+                    "\n\n## What the owner's own notes already say\n"
+                    "(From their Obsidian vault. Build on these where they "
+                    "bear on the idea, and name the note in [[double "
+                    "brackets]] when you do.)\n" + "".join(
+                        f"- [[{n['name']}]]: {n['text']}\n" for n in notes))
+                emit({"event": "brain", "log": f"{slug}: " + (
+                    "one note in the brain bears" if len(notes) == 1
+                    else f"{len(notes)} notes in the brain bear")
+                    + " on this — " + _and([n["name"] for n in notes])})
             emit({"event": "prompt", "label": "research prompt",
                   "text": research_prompt})
             emit({"event": "thinking", "label": thinking})
             research_body = strip_think(chat_stream(
-                target, research_prompt,
+                target, research_prompt, kind="research",
                 on_token=lambda t: emit({"event": "token", "text": t})))
             plan_prompt = ("Write the proposed plan for this idea:\n\n"
                            + body.strip()
@@ -1827,11 +2308,17 @@ def develop_run(emit, slugs=None):
             if found["sources"]:
                 research_body += ("\n\n## Sources\n\n"
                                   + format_sources(found["sources"]))
+            if notes:
+                # written by the engine, not the model: once the project is
+                # in the vault these are links on the map
+                research_body += (
+                    "\n\n## Related notes in your brain\n\n" + "".join(
+                        f"- [[{n['name']}]]\n" for n in notes))
             emit({"event": "prompt", "label": "plan prompt",
                   "text": PLANNER_SYSTEM + "\n\n---\n\n" + plan_prompt})
             emit({"event": "thinking", "label": "drafting proposed plan"})
             plan_body = strip_think(chat_stream(
-                target, plan_prompt, PLANNER_SYSTEM,
+                target, plan_prompt, PLANNER_SYSTEM, kind="proposal",
                 on_token=lambda t: emit({"event": "token", "text": t})))
         except Exception as exc:
             emit({"event": "error", "file": f.name,
@@ -1962,7 +2449,11 @@ heading exactly as given. Plain markdown. No preamble, no closing remarks.
   law or a company. Where the research gives a fact, cite it as [n]. What
   you do not know, say — and say what would have to be found out.
 - %s
+- At most %d words a section, and fewer where there is less to say: a
+  table or a short list beats a paragraph.
 - Plain words. No hype."""
+
+BUSINESS_SECTION_WORDS = 130        # at brevity "full"; see brief()
 
 ACTIONS_SYSTEM = """You turn a project's plan and business plan into who
 does what. Respond with ONLY a JSON object:
@@ -2270,8 +2761,12 @@ def business_run(slug, emit=None, cfg=None):
                    f"## {h}\n({g})" for h, g in part)])
         emit({"event": "thinking",
               "label": f"business plan for {slug}, part {n} of 2"})
+        each = brief("business", cfg, words=BUSINESS_SECTION_WORDS)["words"]
         written.append(_sections_only(strip_think(chat_stream(
-            target, ask, BUSINESS_SYSTEM % where,
+            target, ask, BUSINESS_SYSTEM % (where, each), kind="business",
+            # the stop behind the words: every section at its full length
+            # and as much again
+            budget=len(part) * each * 3,
             on_token=lambda t: emit({"event": "token", "text": t})))))
     body = "\n\n".join(w for w in written if w)
     if len(body) < 400:
@@ -2305,7 +2800,7 @@ def business_run(slug, emit=None, cfg=None):
             "THE BUSINESS PLAN\n" + clip(body, max(2400, budget // 2)),
             "PROPOSAL ITEMS (judge each one)\n" + "\n".join(
                 f"- {key}: {item}" for key, item, doc in PROPOSAL_ITEMS
-                if not doc)]), ACTIONS_SYSTEM,
+                if not doc)]), ACTIONS_SYSTEM, kind="actions",
             on_token=lambda t: emit({"event": "token", "text": t}))
         data = _actions_from(raw, slug, before=project_actions(slug))
         if not data["aria"] and not data["you"]:
@@ -2476,6 +2971,313 @@ def brain_journal(line):
     return None
 
 
+# ---- the map of the brain (aria_graph): the notes and what connects them
+#
+# Read from the vault, never written into it (except the two files the
+# owner asks for). The map is her own reading of the notes — links, tags,
+# names said in passing, notes about the same thing — or, where the owner
+# ran graphify on the vault and chose it, the graph that made.
+
+GraphError = aria_graph.GraphError
+
+
+def brain_map(source=None, scope=None, force=False, cfg=None):
+    """(the map, what it is a map of). BrainError without a vault."""
+    cfg = cfg or config()
+    vault = _vault(cfg)
+    scope = scope if scope in ("aria", "vault") else cfg["brain_scope"]
+    source = source if source in ("aria", "graphify") else cfg["brain_source"]
+    theirs = aria_graph.graphify_file(vault)
+    graph, note = None, ""
+    if source == "graphify":
+        if theirs:
+            try:
+                graph = aria_graph.load_json(theirs["path"])
+            except GraphError as exc:
+                note = (f"graphify's graph could not be read ({exc}) — "
+                        "this is my own map of the notes.")
+        else:
+            note = ("There is no graphify graph in the vault "
+                    "(graphify-out/graph.json) — this is my own map.")
+    used = "graphify" if graph is not None else "aria"
+    if graph is None:
+        graph = aria_graph.load(vault, scope, force=force)
+    return graph, {"vault": str(vault), "name": vault.name, "scope": scope,
+                   "source": used, "graphify": theirs, "note": note}
+
+
+def brain_graph_view(source=None, scope=None, force=False):
+    """Everything the Brain page draws, or why there is nothing to draw."""
+    cfg = config()
+    if not brain_ready(cfg):
+        return {"ready": False, "vault": cfg["obsidian_vault"],
+                "why": ("That folder does not exist: " + cfg["obsidian_vault"]
+                        if cfg["obsidian_vault"] else
+                        "No Obsidian vault is set yet.")}
+    graph, about = brain_map(source, scope, force, cfg)
+    meta = graph["graph"]
+    return {"ready": True, **about, "recall": cfg["brain_recall"],
+            "built": meta.get("built_at", ""),
+            "common_tags": meta.get("common_tags", []),
+            "truncated": meta.get("truncated", 0),
+            "summary": aria_graph.summary(graph), **aria_graph.view(graph)}
+
+
+def brain_node(node_id, source=None, scope=None):
+    """One note of the map: what it is, what it touches, how it begins,
+    and the link that opens it in Obsidian."""
+    graph, about = brain_map(source, scope)
+    info = aria_graph.explain(graph, str(node_id))
+    if info is None:
+        raise ValueError("that note is not on the map (any more)")
+    rel = str(info["node"].get("source_file") or "")
+    info.update(text="", open="", said=_brain_kind(info["node"]))
+    if info["node"]["kind"] in ("note", "outside") \
+            and rel.lower().endswith(".md"):
+        info["text"] = aria_graph.note_text(about["vault"], rel)
+        info["open"] = aria_graph.obsidian_link(about["vault"], rel)
+    return info
+
+
+def brain_path(a, b, source=None, scope=None):
+    """The nearest way between two notes of the map: its steps, and the
+    same in a sentence."""
+    graph, _ = brain_map(source, scope)
+    a, b = str(a), str(b)
+    if a not in graph["_by_id"] or b not in graph["_by_id"]:
+        raise ValueError("that note is not on the map (any more)")
+    steps = aria_graph.path(graph, a, b)
+    return {"steps": steps, "say": _brain_path_say(graph, steps, a, b)}
+
+
+def brain_export(what="json"):
+    """Write her own map into the vault's ARIA folder: as JSON in
+    graphify's form, or as an Obsidian canvas. Returns the file's path.
+    (Always her reading of the notes — a graph graphify made is already a
+    file of its own.)"""
+    graph, about = brain_map(source="aria")
+    if what == "canvas":
+        return aria_graph.write_canvas(about["vault"], graph)
+    if what != "json":
+        raise ValueError("export json or canvas")
+    return aria_graph.write_json(about["vault"], graph)
+
+
+def _and(names, most=3):
+    """'a, b and c' — 'a, b and 4 more' when there are many."""
+    names = list(names)
+    if len(names) > most + 1:
+        names = names[:most] + [f"{len(names) - most} more"]
+    if len(names) < 2:
+        return "".join(names)
+    return ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def _brain_kind(node):
+    """What a node of the map is, in a few words."""
+    kind = node.get("kind")
+    if kind == "note":
+        return {"project": "a project hub of mine",
+                "document": "one of the papers of "
+                            + (node.get("slug") or "a project"),
+                "research": "research I kept",
+                "journal": "a page of my journal",
+                "note": "a note you dictated to me"}.get(
+                    node.get("type"), "one of your notes")
+    return {"outside": "a note of yours, outside my folder",
+            "missing": "a note that is linked to but not written yet",
+            "tag": "a tag"}.get(kind) or \
+        f"a {str(node.get('file_type') or 'node').replace('_', ' ')} node"
+
+
+_BRAIN_STEP = {("references", True): "links to",
+               ("references", False): "is linked from",
+               ("mentions", True): "mentions",
+               ("mentions", False): "is mentioned in",
+               ("tagged", True): "is tagged",
+               ("tagged", False): "is also on",
+               ("semantically_similar_to", True): "is about the same things as",
+               ("semantically_similar_to", False): "is about the same things as"}
+
+
+def _brain_path_say(graph, steps, a="", b=""):
+    name = lambda i: aria_graph.plain_name(graph["_by_id"][i]["label"]) \
+        if i in graph["_by_id"] else str(i)
+    if not steps:
+        return (f"Nothing on the map leads from {name(a)} to {name(b)} — "
+                "no chain of links, tags or shared subjects joins them.")
+    if len(steps) == 1:
+        return f"That is one and the same note: {name(steps[0]['id'])}."
+    said = []
+    for prev, step in zip(steps, steps[1:]):
+        via = step["via"]
+        how = _BRAIN_STEP.get((via["relation"], via["out"]))
+        words = via["relation"].replace("_", " ")
+        said.append(
+            f"{name(prev['id'])} {how} {name(step['id'])}" if how else
+            f"{name(prev['id'])} {words} {name(step['id'])}" if via["out"]
+            else f"{name(step['id'])} {words} {name(prev['id'])}")
+    hops = len(steps) - 1
+    out = (f"{name(steps[0]['id'])} and {name(steps[-1]['id'])} are "
+           + ("directly connected: " if hops == 1 else f"{hops} steps apart: ")
+           + "; ".join(said) + ".")
+    if any(s["via"]["confidence"] != "EXTRACTED" for s in steps[1:]):
+        out += (" Where I say “mentions” or “about the same things”, that "
+                "is my reading of the notes, not a link someone wrote."
+                if graph["graph"].get("built_by") == "aria" else
+                " Some of those steps are inferred, not written down.")
+    return out
+
+
+def _brain_explain_say(graph, node_id):
+    info = aria_graph.explain(graph, node_id)
+    node = info["node"]
+    name = aria_graph.plain_name(node["label"])
+    if not info["groups"]:
+        return (f"{name} is {_brain_kind(node)}, and it stands alone: "
+                "nothing links to it and it links to nothing.")
+    parts = []
+    for g in info["groups"]:
+        how = _BRAIN_STEP.get((g["relation"], g["out"])) or (
+            g["relation"].replace("_", " ") if g["out"]
+            else "is what these " + g["relation"].replace("_", " ") + ":")
+        parts.append(how + " " + _and(
+            [aria_graph.plain_name(i["label"]) for i in g["items"]]))
+    return (f"{name} is {_brain_kind(node)}. It " + "; ".join(parts) + ".")
+
+
+def _brain_summary_say(graph, about):
+    s = aria_graph.summary(graph)
+    mine = about["source"] == "aria"
+    if not s["nodes"]:
+        return ("There are no notes of mine in the vault yet — say “note to "
+                "brain: …” and the map begins."
+                if mine and about["scope"] == "aria" else
+                "The map is empty: I found no notes to read.")
+    written = s["confidence"].get("EXTRACTED", 0)
+    out = [(f"The map covers {s['notes']} note{'s' if s['notes'] != 1 else ''}"
+            + (" of mine" if mine and about["scope"] == "aria" else
+               " across your whole vault" if mine else
+               f" and {s['other']} other things, from graphify's graph")
+            + f" and {s['links']} connections — {written} written down"
+            + (f", {s['links'] - written} worked out" if s["links"] > written
+               else "") + ".")]
+    if s["hubs"]:
+        out.append("The most connected: " + _and(
+            [f"{aria_graph.plain_name(h['label'])} ({h['degree']})"
+             for h in s["hubs"][:3]]) + ".")
+    if len(s["communities"]) > 1:
+        out.append(f"They fall into {len(s['communities'])} groups; the "
+                   "largest gather around " + _and(
+                       [aria_graph.plain_name(c["name"])
+                        for c in s["communities"][:3]]) + ".")
+    if s["orphan_count"]:
+        out.append((f"{s['orphan_count']} notes have" if s["orphan_count"] > 1
+                    else "One note has") + " no link to or from anything"
+                   + (": " if s["orphan_count"] < 4 else ", for example ")
+                   + _and([aria_graph.plain_name(o["label"])
+                           for o in s["orphans"][:3]], most=3) + ".")
+    return " ".join(out)
+
+
+def brain_recall(text, k=2, floor=0.3, skip_slug="", wait=False):
+    """The notes that bear on `text`, each with the passage that does:
+    [{"id", "name", "file", "text", "score"}]. Nothing — at once — without
+    a vault, with recall switched off, or while the map is still being
+    read for the first time (unless `wait`): a reply never waits for it.
+    Her own journal is left out (it names every project every day), and so
+    are the papers of the project being asked about."""
+    cfg = config()
+    if not cfg["brain_recall"] or not brain_ready(cfg) \
+            or not isinstance(text, str) or not text.strip():
+        return []
+    try:
+        vault = _vault(cfg)
+        graph = (aria_graph.load if wait else aria_graph.peek)(
+            vault, cfg["brain_scope"])
+        if not graph:
+            return []
+        out = []
+        for hit in aria_graph.related(graph, text, k=k + 4, floor=floor):
+            node = graph["_by_id"][hit["id"]]
+            if (len(hit["why"]) < 2 and not hit["named"]) \
+                    or node.get("type") == "journal" \
+                    or (skip_slug and node.get("slug") == skip_slug):
+                continue
+            said = aria_graph.passage(vault, hit["source_file"], text)
+            if said:
+                out.append({"id": hit["id"], "name": hit["label"],
+                            "file": hit["source_file"], "text": said,
+                            "score": hit["score"]})
+            if len(out) >= k:
+                break
+        return out
+    except Exception:
+        return []
+
+
+def brain_warm():
+    """Read the vault into the map in the background, so the first
+    question that could use a note does not go without it."""
+    try:
+        cfg = config()
+        if brain_ready(cfg):
+            aria_graph.peek(_vault(cfg), cfg["brain_scope"])
+    except Exception:
+        pass
+
+
+BRAIN_NOTES_SAY = (
+    "From the owner's own notes (their Obsidian vault). When one answers "
+    "the question, go by it and say which note; when none does, ignore "
+    "them:\n")
+
+
+def brain_answer(intent):
+    """The reply to a question about the map (see _detect_graph): {"say",
+    and for the Brain page "focus" (a note's id) or "path" (ids)}."""
+    action = intent["action"]
+    graph, about = brain_map()
+    if action == "brain-summary":
+        return {"say": _brain_summary_say(graph, about)
+                + (" " + about["note"] if about["note"] else "")}
+    if action == "brain-find":
+        hits = aria_graph.related(graph, intent["text"], k=3, floor=0.15)
+        exact = aria_graph.find(graph, intent["text"], kinds=("note",))
+        if exact and exact["id"] not in [h["id"] for h in hits]:
+            hits = [{"id": exact["id"], "label": exact["label"],
+                     "source_file": exact.get("source_file", "")}] + hits[:2]
+        if not hits:
+            return {"say": "Nothing in the notes I can read bears on "
+                           f"“{intent['text']}”."}
+        said = []
+        for h in hits:
+            text = aria_graph.passage(about["vault"], h["source_file"],
+                                      intent["text"], limit=170)
+            said.append(f"“{aria_graph.plain_name(h['label'])}”"
+                        + (f": {text}" if text else ""))
+        return {"say": (f"{len(hits)} notes bear on that. " if len(hits) > 1
+                        else "One note bears on that. ") + " ".join(
+                            t if t.endswith((".", "…", "!", "?")) else t + "."
+                            for t in said),
+                "focus": hits[0]["id"],
+                "notes": [{"id": h["id"], "name": h["label"]} for h in hits]}
+    unknown = lambda said: (f"I can't find a note called “{said}” on the "
+                            "map of the brain.")
+    if action == "brain-explain":
+        if not intent.get("id"):
+            return {"say": unknown(intent["said"])}
+        return {"say": _brain_explain_say(graph, intent["id"]),
+                "focus": intent["id"]}
+    if not intent.get("from") or not intent.get("to"):
+        return {"say": unknown(intent["b"] if intent.get("from")
+                               else intent["a"])}
+    steps = aria_graph.path(graph, intent["from"], intent["to"])
+    return {"say": _brain_path_say(graph, steps, intent["from"], intent["to"]),
+            "path": [s["id"] for s in steps],
+            "focus": intent["from"]}
+
+
 def _project_doc(proj, name):
     for f in (proj / "docs" / f"{name}.md", proj / f"{name}.md"):
         if f.is_file():
@@ -2636,6 +3438,9 @@ def board():
         "knowledge": knowledge,
         "open_tasks": open_tasks,
         "active": active,
+        # background jobs given to an agent in chat ("mission critic to
+        # …"), newest first: their output is something to read, like a note
+        "missions": mission_list()[::-1][:12],
     }
 
 
@@ -2814,6 +3619,24 @@ INTENT_TASK = re.compile(
     r"refuse)\s+(?:the\s+)?(?:task\s+(?:number\s+)?(t?\d+)|(t\d+))\b"
     r"(?:\s+(?:in|on|of|for)\s+(?:the\s+)?(.+?))?"
     r"\s*(?:(?::|,|—|\bwith\b|\bbecause\b)\s*(.+))?$", re.I | re.S)
+# who does a task is the owner's to change while it has not started:
+# "give t5 in larder to the scribe", "assign task 7 of larder to critic"
+# "let the critic do t5 in larder". The project goes without saying when
+# only one has that task waiting to start.
+INTENT_ASSIGN = re.compile(
+    r"^\s*(?:give|assign|hand|re-?assign|move)\s+(?:the\s+)?"
+    r"(?:task\s+(?:number\s+)?(t?\d+)|(t\d+))"
+    r"(?:\s+(?:in|on|of|for)\s+(?:the\s+)?(.+?))?"
+    r"\s+to\s+(?:the\s+)?(\w[\w-]*)(?:\s+agent)?\s*[.!]?\s*$", re.I)
+INTENT_ASSIGN_BY = re.compile(
+    r"^\s*(?:let|have|make|get)\s+(?:the\s+)?(\w[\w-]*)(?:\s+agent)?\s+"
+    r"(?:to\s+)?(?:do|take|handle|write|work\s+on)\s+(?:the\s+)?"
+    r"(?:task\s+(?:number\s+)?(t?\d+)|(t\d+))"
+    r"(?:\s+(?:in|on|of|for)\s+(?:the\s+)?(.+?))?\s*[.!]?\s*$", re.I)
+INTENT_TEAM = re.compile(
+    r"^\s*(?:who(?:'s| is)\s+(?:working\s+)?on|which\s+agents?\s+(?:are|is)"
+    r"\s+(?:working\s+)?on|(?:the\s+)?(?:team|agents)\s+(?:for|of|on))\s+"
+    r"(?:the\s+)?(.+?)\s*\??\s*$", re.I)
 INTENT_AUTOPILOT = re.compile(
     r"^\s*(?:work on|start (?:work(?:ing)? on|autopilot(?: on| for)?)|"
     r"autopilot|begin(?: work(?:ing)? on)?|resume(?: work(?:ing)? on)?|"
@@ -2915,12 +3738,63 @@ INTENT_TRY = re.compile(
     r"run\s+the\s+(?:tests|checks)\s+(?:for|of|on))\s+(.+?)\s*$", re.I)
 INTENT_NAVIGATE = re.compile(
     r"^\s*(?:open|show(?: me)?|go to|take me to|switch to|bring up)\s+"
-    r"(?:the\s+)?(.+?)(?:\s+(?:page|tab|view|screen))?\s*$", re.I)
+    r"(?:the\s+|my\s+)?(.+?)(?:\s+(?:page|tab|view|screen))?\s*$", re.I)
 INTENT_BRAIN = re.compile(
     r"^\s*(?:(?:note|save|write|add)(?: this| that| it)? (?:to|in|into) "
     r"(?:my |the )?(?:second brain|brain|obsidian|vault)|brain note|"
     r"remember (?:this )?in (?:my |the )?(?:brain|obsidian|vault))\b"
     r"[:,]?\s*(.*)$", re.I | re.S)
+# Questions about the map of the brain. "How is X connected to Y" is asked
+# of many things, so those two are only taken as questions about the brain
+# when the notes they name are on the map, or the sentence says "in my
+# brain" (see _detect_graph).
+_IN_BRAIN = (r"(?P<cue>\s+(?:in|on|from)\s+(?:my|the)\s+(?:second\s+)?"
+             r"(?:brain|notes|vault|graph|map|obsidian))?\s*\??\s*$")
+INTENT_GRAPH_PATH = re.compile(
+    r"^\s*(?:(?:how|where)\s+(?:is|are|does|do)\s+(?P<a1>.+?)\s+"
+    r"(?:connect(?:ed)?|link(?:ed)?|relate(?:d)?|tied?)\s+(?:to|with)\s+"
+    r"(?P<b1>.+?)"
+    r"|what\s+(?:connects|links|ties|relates|joins)\s+(?P<a2>.+?)\s+"
+    r"(?:and|to|with)\s+(?P<b2>.+?)"
+    r"|(?:(?:show|find|give|what(?:'s|\s+is))\s+)?(?:me\s+)?(?:the\s+)?"
+    r"(?:path|connection|link|route|way)s?\s+(?:between|from)\s+"
+    r"(?P<a3>.+?)\s+(?:and|to)\s+(?P<b3>.+?)"
+    r"|(?:is|are)\s+(?P<a4>.+?)\s+(?:connected|linked|related)\s+"
+    r"(?:to|with)\s+(?P<b4>.+?))" + _IN_BRAIN, re.I)
+INTENT_GRAPH_EXPLAIN = re.compile(
+    r"^\s*(?:what(?:'s|\s+is|\s+are)?\s+(?:connected|linked|related|tied)"
+    r"\s+(?:to|with)\s+(?P<x1>.+?)"
+    r"|what\s+(?:links|connects|points|leads)\s+to\s+(?P<x2>.+?)"
+    r"|what\s+does\s+(?P<x3>.+?)\s+(?:link|connect|point|lead)\s+to"
+    r"|(?:show|explain|list|give)\s+(?:me\s+)?(?:the\s+)?(?:connections|"
+    r"links|neighbou?rs)\s+(?:of|for|to|from|around)\s+(?P<x4>.+?))"
+    + _IN_BRAIN, re.I)
+INTENT_GRAPH_NOTES = re.compile(
+    r"^\s*(?:what\s+(?:do|does)\s+(?:my|the)\s+(?:notes|brain|vault)\s+"
+    r"(?:say|have|know|hold)\s+(?:about|on)\s+(?P<q1>.+?)"
+    r"|what\s+(?:do\s+(?:i|we|you)\s+have|have\s+(?:i|we)\s+got|is\s+"
+    r"there)\s+(?:on|about)\s+(?P<q2>.+?)\s+in\s+(?:my|the)\s+"
+    r"(?:notes|brain|vault)"
+    r"|(?:search|look\s+(?:in|through)|check)\s+(?:my|the)\s+"
+    r"(?:notes|brain|vault)\s+(?:for|about|on)\s+(?P<q3>.+?)"
+    r"|(?:find|any)\s+notes\s+(?:about|on)\s+(?P<q4>.+?)"
+    r"|(?:which|what)\s+notes\s+(?:are\s+)?(?:about|on|mention|cover)\s+"
+    r"(?P<q5>.+?))\s*\??\s*$", re.I)
+INTENT_GRAPH_SUMMARY = re.compile(
+    r"^\s*(?:what(?:'s|\s+is)\s+in\s+(?:my|the)\s+(?:second\s+)?"
+    r"(?:brain|vault)"
+    r"|(?:(?:give|tell)\s+me\s+)?(?:an?\s+|the\s+)?(?:summary|overview|"
+    r"stats|shape)\s+of\s+(?:my|the)\s+(?:second\s+)?(?:brain|notes|"
+    r"vault|graph)"
+    r"|(?:brain|graph|vault)\s+(?:summary|overview|stats|report)"
+    r"|how\s+(?:big|large|connected)\s+is\s+(?:my|the)\s+(?:second\s+)?"
+    r"(?:brain|vault|graph)"
+    r"|(?:what|which)\s+(?:are|is)\s+(?:my|the)\s+(?:most\s+connected|"
+    r"biggest|main|central)\s+notes?"
+    r"|(?:what|which)\s+notes\s+(?:are\s+|have\s+)?(?:(?:not\s+|un)"
+    r"(?:linked|connected)|no\s+links|orphan(?:s|ed)?|on\s+their\s+own)"
+    r"|summari[sz]e\s+(?:my|the)\s+(?:second\s+)?(?:brain|notes|vault))"
+    r"\s*\??\s*$", re.I)
 INTENT_GITHUB = re.compile(
     r"^\s*(?:(?:push|publish|send)\s+(.+?)\s+to\s+github|(?:open|create|"
     r"make)\s+(?:a\s+)?(?:pr|pull\s+request)\s+(?:for|on)\s+(.+?))\s*$",
@@ -2949,8 +3823,16 @@ VIEWS = {"chat": "chat", "conversation": "chat", "home": "chat",
          "gantt chart": "projects", "timeline": "projects",
          "board": "board", "pipeline": "board", "pipeline board": "board",
          "inbox": "board", "ideas": "board",
-         "agents": "agents", "agent": "agents", "missions": "agents",
-         "team": "agents", "skills": "agents",
+         # agents are part of a project now: its Team tab
+         "agents": "projects", "agent": "projects", "team": "projects",
+         "skills": "projects", "missions": "board",
+         "brain": "brain", "graph": "brain", "brain graph": "brain",
+         "knowledge graph": "brain", "second brain": "brain",
+         "obsidian": "brain", "vault": "brain", "brain map": "brain",
+         "map": "brain", "map of my brain": "brain",
+         "map of the brain": "brain", "graph of my notes": "brain",
+         "map of my notes": "brain", "notes graph": "brain",
+         "note graph": "brain",
          "orb": "orb", "focus mode": "orb", "voice": "orb",
          "settings": "settings", "preferences": "settings"}
 PROJECT_TABS = {"gantt": "gantt", "gantt chart": "gantt", "timeline": "gantt",
@@ -2962,6 +3844,8 @@ PROJECT_TABS = {"gantt": "gantt", "gantt chart": "gantt", "timeline": "gantt",
                 "changes": "changes", "changelog": "changes",
                 "report": "report", "final report": "report",
                 "live": "live", "activity": "live",
+                "team": "team", "agents": "team", "agent": "team",
+                "skills": "team", "who": "team",
                 "assessment": "brief", "plan": "kanban"}
 
 
@@ -2983,14 +3867,19 @@ def command_phrases(cfg=None):
            "open <project> in my editor", "refine <project>",
            "run <project>",
            "ask the <agent> to <task>", "mission <agent> to <task>",
+           "who is working on <project>",
+           "give <task id> in <project> to <agent>",
            "use skill <name>", "drop skill",
-           "open <chat|projects|board|agents|settings>"]
+           "open <chat|projects|board|brain|settings>"]
     if cfg["webhooks"]:
         out.append("trigger <webhook>")
     if cfg["web_access"]:
         out += ["search for <topic>", "read <url>"]
     if cfg["obsidian_vault"]:
-        out.append("note to brain: <text>")
+        out += ["note to brain: <text>", "what's in my brain",
+                "what is connected to <note>",
+                "how is <note> connected to <note>",
+                "what do my notes say about <topic>"]
     if cfg["github_access"]:
         out.append("push <project> to github")
     return out
@@ -3066,6 +3955,44 @@ def detect_intent(text):
     return found
 
 
+def _detect_graph(text, cfg):
+    """A question about the map of the brain, or None."""
+    if INTENT_GRAPH_SUMMARY.match(text):
+        return {"action": "brain-summary"}
+    m = INTENT_GRAPH_NOTES.match(text)
+    if m:
+        return {"action": "brain-find", "text": next(
+            g for g in m.group("q1", "q2", "q3", "q4", "q5") if g
+        ).strip(" ?.\"'“”")}
+    one, two = INTENT_GRAPH_EXPLAIN.match(text), INTENT_GRAPH_PATH.match(text)
+    m = one or two
+    if not m:
+        return None
+    clean = lambda g: re.sub(r"^(?:the|my|a|an)\s+", "", g.strip(
+        " ?.\"'“”"), flags=re.I)
+    if not brain_ready(cfg):
+        # said of the brain in so many words: say why there is no answer
+        return {"action": "brain-summary"} if m.group("cue") else None
+    try:
+        graph = brain_map(cfg=cfg)[0]
+    except Exception:
+        return None
+    if one:
+        said = clean(next(g for g in one.group("x1", "x2", "x3", "x4") if g))
+        node = aria_graph.find(graph, said)
+        if node or one.group("cue"):
+            return {"action": "brain-explain", "said": said,
+                    "id": node["id"] if node else ""}
+        return None
+    n = next(i for i in "1234" if two.group("a" + i))
+    a, b = clean(two.group("a" + n)), clean(two.group("b" + n))
+    na, nb = aria_graph.find(graph, a), aria_graph.find(graph, b)
+    if (na and nb) or two.group("cue"):
+        return {"action": "brain-path", "a": a, "b": b,
+                "from": na["id"] if na else "", "to": nb["id"] if nb else ""}
+    return None
+
+
 def _detect(text, cfg):
     m = INTENT_SKILL_ON.match(text)
     if m:
@@ -3086,6 +4013,9 @@ def _detect(text, cfg):
     m = INTENT_BRAIN.match(text)
     if m:
         return {"action": "brain-note", "text": m.group(1).strip()}
+    found = _detect_graph(text, cfg)
+    if found:
+        return found
     m = INTENT_GITHUB.match(text)
     if m:
         slug = match_project(m.group(1) or m.group(2))
@@ -3093,6 +4023,29 @@ def _detect(text, cfg):
             return {"action": "github-push", "slug": slug}
     # commands that name a project: an unmatched name gets a straight "no
     # such project" rather than a chat model's improvisation
+    m, by = INTENT_ASSIGN.match(text), INTENT_ASSIGN_BY.match(text)
+    if m or by:
+        task_id, said, agent = (
+            (m.group(1) or m.group(2), m.group(3), m.group(4)) if m else
+            (by.group(2) or by.group(3), by.group(4), by.group(1)))
+        task_id = task_id.lower()
+        task_id = task_id if task_id.startswith("t") else "t" + task_id
+        among = []
+        if said:
+            slug = match_project(said)
+            if not slug:
+                return {"action": "no-project", "said": said.strip()}
+        else:                 # no project named: the one where it can move
+            among = [p["slug"] for p in list_projects()
+                     if task_id in p.get("open_tasks", [])]
+            slug = among[0] if len(among) == 1 else ""
+        return {"action": "assign", "slug": slug, "agent": agent.lower(),
+                "task": task_id, "among": [] if slug else among}
+    m = INTENT_TEAM.match(text)
+    if m:
+        slug = match_project(m.group(1))
+        if slug:
+            return {"action": "team", "slug": slug}
     m = INTENT_TASK.match(text)
     if m:
         task_id = (m.group(2) or m.group(3)).lower()
@@ -3335,6 +4288,29 @@ def perform(intent, source="chat"):
                     "plan around it."))
             except ValueError:
                 out.update(slug=slug, say=nothing)
+    elif action == "assign":
+        slug = intent["slug"]
+        if not slug:
+            among = intent.get("among") or []
+            out["say"] = (
+                f"{intent['task']} has not started in more than one project "
+                f"({', '.join(among)}) — say which: 'give {intent['task']} "
+                f"in {among[0]} to the {intent['agent']}'." if among else
+                f"No project has a task {intent['task']} that has not "
+                "started — only those can be given to someone else.")
+            return out
+        try:
+            done = autopilot_assign(slug, intent["task"],
+                                    agent=intent["agent"], via=source)
+            out.update(slug=slug, task=done["id"], say=(
+                f"{done['id']} — “{done['title']}” — goes to the "
+                f"{done['agent']} now."))
+        except ValueError as exc:
+            out.update(slug=slug, say=str(exc)[0].upper() + str(exc)[1:]
+                       + ".")
+    elif action == "team":
+        out.update(slug=intent["slug"], say=team_text(intent["slug"]),
+                   view="projects", tab="team")
     elif action == "autopilot-start":
         slug = intent["slug"]
         try:
@@ -3432,8 +4408,13 @@ def perform(intent, source="chat"):
                    where=str(_project_dir(intent["slug"])))
     elif action == "navigate":
         names = {"chat": "the chat", "projects": "Projects",
-                 "board": "the pipeline board", "agents": "Agents",
+                 "board": "the pipeline board", "brain": "the brain",
                  "settings": "Settings"}
+        if intent.get("tab") == "team" and not intent.get("say"):
+            intent = dict(intent, say=(
+                "Opening the team"
+                + (f" of {intent['slug']}" if intent.get("slug") else "")
+                + " — agents are part of each project now."))
         out.update(view=intent["view"], tab=intent.get("tab", ""),
                    slug=intent.get("slug", ""),
                    say=intent.get("say") or (
@@ -3466,6 +4447,12 @@ def perform(intent, source="chat"):
                            say=f"Written to your brain as “{path.stem}”.")
             except BrainError as exc:
                 out["say"] = str(exc)
+    elif action in ("brain-summary", "brain-find", "brain-explain",
+                    "brain-path"):
+        try:
+            out.update(brain_answer(intent))
+        except (BrainError, GraphError) as exc:
+            out["say"] = str(exc)
     elif action == "github-push":
         try:
             info = project_push(intent["slug"])
@@ -3527,7 +4514,7 @@ def _patience():
 
 
 def converse(messages, on_token=None, skill=None, patience=None,
-             on_status=None):
+             on_status=None, on_notes=None):
     """Persona chat (fast tier). With `skill`, that skill's instructions are
     loaded into the system prompt so any model — not just Claude — can
     follow them.
@@ -3535,7 +4522,10 @@ def converse(messages, on_token=None, skill=None, patience=None,
     A reply always comes back in bounded time: if the model has not begun
     to answer within `patience` seconds (default: see _patience) — it is
     busy with autopilot's own work, or still loading — she says so, and
-    where things stand, instead of leaving the chat hanging."""
+    where things stand, instead of leaving the chat hanging.
+
+    Notes of the brain that bear on what was asked are put before the
+    model with it (brain_recall); `on_notes` is told which."""
     cfg = config()
     last = next((m.get("content", "") for m in reversed(messages)
                  if m.get("role") == "user"), "")
@@ -3547,6 +4537,13 @@ def converse(messages, on_token=None, skill=None, patience=None,
                       f"{project_status_text(slug)}\n")
         except Exception:
             detail = ""
+    notes = brain_recall(last, skip_slug=slug or "") \
+        if isinstance(last, str) and not skill else []
+    if notes:
+        detail += BRAIN_NOTES_SAY + "".join(
+            f"- “{n['name']}”: {n['text']}\n" for n in notes)
+        if on_notes:
+            on_notes([{"id": n["id"], "name": n["name"]} for n in notes])
     system = CHAT_SYSTEM.format(
         summary=board_summary_text(), detail=detail,
         web_fact=WEB_FACT_ON if cfg["web_access"] else WEB_FACT_OFF,
@@ -3586,7 +4583,9 @@ def converse(messages, on_token=None, skill=None, patience=None,
             box["reply"] = chat_messages(
                 target, [{"role": "system", "content": system}] + trimmed,
                 on_token=token, on_thought=thought,
-                think=None if cfg.get("thinking") == "always" else False)
+                think=None if cfg.get("thinking") == "always" else False,
+                # (a loaded skill may ask for a long answer: no limit then)
+                kind="" if skill else "chat")
         except Exception as exc:
             box["error"] = exc
         first.set()
@@ -3860,10 +4859,19 @@ def _agent_from(path, library=False, source=""):
                       body)
         body = re.sub(r"Claude Code", "the AI coding agent", body)
         body = re.sub(r"\bClaude\b", "the assistant", body).strip()
+    try:
+        words = max(0, int(float(fm.get("words") or 0)))
+    except ValueError:
+        words = 0
     return {
         "name": _unquote(fm.get("name", path.stem)).lower(),
         "role": _unquote(fm.get("role") or fm.get("description", "")),
         "skills": skills,
+        # how its work arrives, and the most words of prose it writes at
+        # brevity "full" (0: as long as the work is) — what the planner
+        # weighs when it picks who does a task
+        "delivers": _unquote(fm.get("delivers", "")),
+        "words": words,
         "model": model or "smart",
         "web": fm.get("web", "").strip().lower() in ("true", "yes", "on")
                or "web" in tools or "websearch" in tools,
@@ -3955,15 +4963,18 @@ def agent_system(agent, skills=(), researched=False, budget=7000):
 
 
 def run_agent(name, task, emit, timeout=3600, model="", skills=None,
-              web=None, max_seconds=0, info=None):
+              web=None, max_seconds=0, info=None, words=None, budget=None):
     """Run one agent on one task: role + skills + model.
 
     `model` overrides the agent's own `model:` — a tier (fast/smart/deep)
     or a direct backend/model spec like `ollama/gpt-oss:120b`. `skills`
     adds to the agent's own. `web` attaches live web research to the task
-    (default: the agent's `web:` setting). Streams thinking via emit and
+    (default: the agent's `web:` setting). `words` is the most its answer
+    may run to (default: the agent's own `words:`; 0 = no limit — a task
+    that delivers files says in its prompt how long they may be) and
+    `budget` the tokens it is stopped at. Streams thinking via emit and
     returns the reply; `info`, when given, is filled with what was actually
-    used: model, skills, sources."""
+    used: model, skills, sources — and what was written."""
     agent = get_agent(name)
     if agent is None:
         raise ValueError(f"no such agent: {name} (defined in system/agents/)")
@@ -3988,8 +4999,12 @@ def run_agent(name, task, emit, timeout=3600, model="", skills=None,
         agent, skills, researched=bool(sources),
         budget=int(prompt_budget(cfg, mspec) * 0.5))
     for sk in missing:
-        emit({"event": "error",
-              "log": f"skill '{sk}' not installed — continuing without it"})
+        # a skill the agent names for itself is know-how it uses where it
+        # is installed; one a task asked for is worth a word when missing
+        if sk in (skills or ()):
+            emit({"event": "error",
+                  "log": f"skill '{sk}' not installed — continuing "
+                         "without it"})
     if info is not None:
         info.update(model=target.get("spec", target["model"]),
                     skills=loaded, sources=sources)
@@ -4000,20 +5015,35 @@ def run_agent(name, task, emit, timeout=3600, model="", skills=None,
                  + (", with web research" if sources else "")
                  + f") working on: {' '.join(task.split())[:120]}"})
     emit({"event": "thinking", "label": f"{agent['name']} thinking"})
-    reply = chat_stream(target, task, system, timeout=timeout,
-                        max_seconds=max_seconds,
-                        on_token=lambda t: emit({"event": "token", "text": t}))
+    if words is None:
+        words = agent.get("words", 0)
+    if budget is None:              # the stop behind the words, well clear
+        budget = brief("task", cfg, words=words)["words"] * 4 if words else 0
+    with tagged(agent=agent["name"]):
+        reply = chat_stream(
+            target, task, system, timeout=timeout, max_seconds=max_seconds,
+            kind="task", words=words, budget=budget,
+            on_token=lambda t: emit({"event": "token", "text": t}))
     said = last_call()
+    limited = said.get("cut_by") == "budget"
+    if info is not None:
+        info.update(tokens=said.get("tokens", 0),
+                    thought=int(said.get("thought", 0) / THOUGHT_CHARS))
     if info is not None and said.get("cut_off"):
+        info["cut_by"] = "budget" if limited else "window"
         info["cut_off"] = (
-            f"the reply was cut off: {said.get('model') or 'the model'} ran "
-            "out of room in its window"
-            + (f" of {said['window']} tokens" if said.get("window") else "")
-            + " before it had finished")
+            f"the reply was cut off: {said.get('model') or 'the model'} "
+            + (f"wrote past the {said.get('limit')} tokens this answer was "
+               "given" if limited else
+               "ran out of room in its window"
+               + (f" of {said['window']} tokens" if said.get("window")
+                  else "") + " before it had finished"))
     emit({"event": "stage_done", "stage": "agent", "agent": agent["name"],
           "log": f"agent {agent['name']} finished"
-                 + (" — but its reply was cut off (the model's window was "
-                    "full)" if said.get("cut_off") else "")})
+                 + (" — but its reply was cut off ("
+                    + ("it wrote past its limit" if limited
+                       else "the model's window was full") + ")"
+                    if said.get("cut_off") else "")})
     return strip_think(reply)
 
 
@@ -4490,7 +5520,7 @@ def list_projects():
                 except ValueError:
                     pass
             done = total = 0
-            gated = []
+            gated, unstarted = [], []
             if (auto / "plan.json").is_file():
                 try:
                     tasks = json.loads((auto / "plan.json").read_text(
@@ -4499,6 +5529,9 @@ def list_projects():
                                  if t.get("status") != "skipped"])
                     done = len([t for t in tasks
                                 if t.get("status") == "done"])
+                    # not started: these can still be given to someone else
+                    unstarted = [str(t.get("id")) for t in tasks
+                                 if t.get("status") == "todo"]
                     # waiting on the owner — minus what they have already
                     # answered (an answer is a file until she folds it in)
                     gated = [{"id": str(t.get("id")),
@@ -4527,6 +5560,7 @@ def list_projects():
                         "waiting": state.get("waiting", ""),
                         "failed": (state.get("stats") or {}).get("failed", 0),
                         "done": done, "total": total, "needs_you": gated,
+                        "open_tasks": unstarted,
                         "has_plan": _project_doc(d, "proposed-plan") is not None})
     return out
 
@@ -5115,6 +6149,46 @@ def autopilot_decide(slug, task_id, approve=True, note="", via="app"):
                                via=via)
 
 
+def autopilot_assign(slug, task_id, agent=None, model=None, size=None,
+                     skills=None, via="app"):
+    """The owner's own choice of who does a task that has not started —
+    which agent, on which model, how big, with what know-how."""
+    return _autopilot().assign(slug, task_id, agent=agent, model=model,
+                               size=size, skills=skills, via=via)
+
+
+def project_team(slug):
+    """Who works on a project, what each wrote, who else could."""
+    return _autopilot().team(slug)
+
+
+def team_text(slug):
+    """The team of a project, the way she would say it."""
+    data = project_team(slug)
+    if not data["agents"]:
+        return (f"Nobody has been given work on {slug} yet — the team is "
+                "chosen when its first batch is planned.")
+    said = []
+    for a in data["agents"][:5]:
+        t = a["tasks"]
+        bits = [f"{t['done']} done" if t["done"] else "",
+                f"{t['active']} in hand" if t["active"] else "",
+                f"{t['todo']} to do" if t["todo"] else "",
+                f"{t['failed']} failed" if t["failed"] else ""]
+        said.append(f"the {a['name']} — " + ", ".join(b for b in bits if b)
+                    + (f", about {a['tokens']:,} tokens written"
+                       if a["tokens"] else ""))
+    left = len(data["open"])
+    if not left:
+        return f"On {slug}: " + "; ".join(said) + "."
+    first = data["open"][0]
+    other = next((n for n in data["names"] if n != first["agent"]), "critic")
+    return (f"On {slug}: " + "; ".join(said) + "."
+            + f" {left} task{'s have' if left != 1 else ' has'} not "
+              "started and can still be given to someone else — say "
+              f"'give {first['id']} in {slug} to the {other}'.")
+
+
 def autopilot_tick(slug, emit):
     return _autopilot().tick(slug, emit)
 
@@ -5308,13 +6382,17 @@ def autopilot_busy():
 _BOOL_KEYS = {"auto_pipeline", "business_plans", "web_access",
               "github_access", "ollama_autostart", "models_warm",
               "brain_journal", "autopilot_git", "autopilot_refine",
-              "desktop_notifications", "giants_free_memory"}
+              "desktop_notifications", "giants_free_memory",
+              "autopilot_edits", "brain_recall"}
 _CHOICE_KEYS = {
     "web_search": {"auto", "duckduckgo", "brave", "searxng", "wikipedia",
                    "none"},
     "autopilot_after_goal": {"improve", "stop"},
     "giants_use": {"auto", "always", "never"},
     "thinking": {"auto", "always", "never"},
+    "brevity": set(BREVITY),
+    "brain_scope": {"aria", "vault"},
+    "brain_source": {"aria", "graphify"},
     "autopilot_checks": {"sandbox", "direct", "off"},
     "engine": {"ollama", "claude"},
     "voice_engine": {"auto", "local", "browser"},
@@ -5332,7 +6410,7 @@ _TEXT_KEYS = {"obsidian_vault", "fast", "smart", "deep", "stt_model",
               "giant_coder", "giants_flags", "editor", "terminal",
               "heartbeat_url", "voice_name", "alexa_url",
               "alexa_skill_id", "based_in", "ollama_keep_alive",
-              "ollama_command"}
+              "ollama_command", "output_skills"}
 SETTABLE = _BOOL_KEYS | set(_CHOICE_KEYS) | _NUMBER_KEYS | _TEXT_KEYS
 
 

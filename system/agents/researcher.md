@@ -6,6 +6,8 @@ model: smart
 # web: true attaches live web research (search + page reads) to this
 # agent's tasks whenever aria.web_access is on
 web: true
+delivers: findings under headings, each with its source, and three open questions
+words: 500
 ---
 
 Dig into the subject you are given and produce organised findings: what

@@ -33,7 +33,9 @@ assess → map the road → plan → [ execute → verify → record ]* → refl
    **agent** (the standing team, or a library specialist that fits this
    project), the **skills** it should load, the **model** it needs (a
    tier, a specific installed model, or one of your
-   [giants](MODEL-GARAGE.md) by its role), whether it is **hard** — the
+   [giants](MODEL-GARAGE.md) by its role), its **size** — small, medium
+   or large, which sets how much may be written for it
+   ([below](#the-team-and-how-much-it-writes)) — whether it is **hard** — the
    few tasks an everyday model is likely to get wrong, which go to a
    giant — the files it must read, what it depends on, *why* it exists,
    and an observable `done_when`. A task that turns on something only you
@@ -41,7 +43,9 @@ assess → map the road → plan → [ execute → verify → record ]* → refl
    yours](#when-a-decision-is-yours).
 4. **Execute.** One task at a time, in dependency order. The agent sees
    the goal, the project memory, the files it asked for and its
-   dependencies' output, and answers with whole files in `file:` blocks.
+   dependencies' output. It answers with the lines that change — an
+   `edit:` block of search-and-replace pairs for a file that exists, a
+   whole `file:` block only for a new one — and three lines of notes.
    Tasks marked *research* get live web material with sources attached.
 5. **Verify.** Three things, in this order. Mechanically — does the
    Python, JSON, shell or JavaScript even parse? Then **the project's own
@@ -107,6 +111,9 @@ The **Projects** page:
 - **Board** — To Do · Planning · In Progress · Reviewing · Done. Each card
   shows its agent, model and skills, and how long it took. Finished work
   beyond the newest forty folds away — "Show earlier" brings it back.
+- **Team** — who works on the project and what each wrote; a task that
+  has not started is yours to give to someone else
+  ([below](#the-team-and-how-much-it-writes)).
 - **Gantt** — the newest work at the top, in measured time. A finished
   bar is as long as the task really took; work not done yet is predicted
   from what this machine has measured — not from the planner's guess
@@ -188,6 +195,67 @@ your decision, or for a model server that was away, are not in it — and
 it does not know when the machine will be on. And it is an estimate of a
 road that gets redrawn: steer her, or let an audit find gaps, and the
 figure moves with the road.
+
+## The team, and how much it writes
+
+Every word a local model writes is paid for in time, and on a model that
+does not fit on the graphics card a page is minutes. Three things decide
+how much a task writes: **who** does it, on **which model**, and how
+**big** the planner thinks it is.
+
+- **Each agent says how its work arrives.** In its file under
+  `system/agents/`: `delivers:` (the coder: "a change as the changed
+  lines only, a new file whole; three lines of notes") and `words:`, the
+  length its prose runs to on a medium task (the scribe: 400; the coder:
+  0 — its work is code, as long as the code is). The planner reads both
+  when it decides who gets a task.
+- **Each task has a size.** *Small* is four tenths of its agent's
+  measure, *medium* all of it, *large* two and a half times. Behind the
+  length it is asked to keep to there is a stop in tokens, so a model
+  that runs on is cut off rather than waited for. An answer that was cut
+  off is asked for again without the stop: the stop was a guess, and a
+  second wrong guess would cost a third attempt.
+- **A change is sent as the change.** A file that exists is changed by
+  an `edit:` block — the lines to find, the lines that replace them —
+  not written out again. An edit that does not apply (the lines are not
+  there, or are there twice) rejects the attempt with the reason and the
+  nearest line, and the retry sees it. A file the agent was shown only in
+  part can not be written back whole, which used to lose the part it
+  never saw. `autopilot_edits: false` goes back to whole files.
+
+The **Team** tab shows the result: every agent with tasks on the project,
+how many it has in each state, and what it wrote — tokens, tokens per
+finished task, time, and how many answers were stopped at their limit.
+Below that, where all of the project's writing went by kind of answer
+(planning, tasks, verdicts, memory…), and how files were changed.
+
+![Projects — team](ui-team.png)
+
+**A task that has not started is yours to give away**: another agent,
+another model, another size, other skills. On the Team tab, in chat
+("give t5 in larder to the scribe", "who is working on larder"), or
+
+```bash
+bin/aria autopilot <slug> team
+bin/aria autopilot <slug> assign t5 agent=scribe size=small
+```
+
+Your choice is a file (`autopilot/assign-<id>.json`), like an answer on a
+task that waits for you: it shows at once, is folded into the plan before
+her next step, and holds — she does not put a giant in the place of a
+model you set. A task that has started is no longer yours to move; steer
+her instead.
+
+All of this follows the `brevity` setting (Settings → Models → *How much
+she writes*): `off` asks for nothing and limits nothing; `lite` tells
+each call to give only what was asked for, with the stops half as far
+again and reasoning left on everywhere; `full` (the default) holds each
+kind of answer to its length and its stop, and asks for short answers
+and whole documents without reasoning first; `ultra` tightens lengths
+and stops to six tenths and has only planning, tasks and code review
+reason first. `bin/aria output [days] [slug]` shows what was written, by
+kind of call — compare a week at one level with a week at another rather
+than take it on trust.
 
 ## Steering without stopping
 
@@ -439,7 +507,7 @@ Under `<project>/autopilot/` (`.aria/` for an adopted codebase):
 | `plan-archive.jsonl` | finished tasks that have left the board (still on the Gantt and under "Show earlier") |
 | `MEMORY.md` | the working memory, rewritten after every batch (a project first run under the earlier autopilot has `lessons.md`; it is folded in at the first rewrite) |
 | `STEERING.md` | your guidance |
-| `STOP`, `STEER`, `decision-<id>.json` | your signals — stop, new guidance, an answer on a task that waits for you — picked up before her next step and then removed |
+| `STOP`, `STEER`, `decision-<id>.json`, `assign-<id>.json` | your signals — stop, new guidance, an answer on a task that waits for you, a task given to someone else — picked up before her next step and then removed |
 | `changes.jsonl` | the complete, structured change record |
 | `CHANGELOG.md` | the same, readable |
 | `task-<id>.md` | every attempt at every task, with its verdict |
@@ -453,7 +521,9 @@ Under `<project>/autopilot/` (`.aria/` for an adopted codebase):
 Beside it, in the project's `docs/`: `business-plan.md`,
 `action-list.md` and `actions.json` (the same list as data — your ticks
 live there). Machine-wide, in `system/`: `pace.json`, the measured times
-every project's estimates are made from. It never leaves this machine.
+every project's estimates are made from, and `output.jsonl`, what every
+model call wrote (kind of call, tokens, time — not the text). Neither
+leaves this machine.
 
 ## Where it runs
 
@@ -495,7 +565,12 @@ never blocks triage, chat or missions; it shares only the hardware.
   complete nothing before she pauses herself. All off or lenient by
   default.
 - **Skills and specialists** come from `aria install-skills`. For each
-  project the planner is offered only the ones that fit its goal.
+  project the planner is offered only the ones that fit its goal — and,
+  whatever the goal, the installed skills that shape how work is written
+  (`output_skills`: ponytail, ponytail-review, code-simplification).
+- **How much she writes** is the `brevity` setting and each task's size
+  ([above](#the-team-and-how-much-it-writes)). If answers are being cut
+  short — the Team tab counts them — try `lite` before `off`.
 - **Giants** ([MODEL-GARAGE.md](MODEL-GARAGE.md)): with `giants_use: auto`
   a giant gets the tasks the planner marks as hard, and the last attempt
   at anything an everyday model failed twice; `always` sends every
@@ -518,8 +593,14 @@ never blocks triage, chat or missions; it shares only the hardware.
 - Tests that need the network, a database or packages that are not
   installed cannot run in the sandbox; they count as "already failing"
   and protect nothing.
-- Files are rewritten whole, so very large files are expensive and risky
-  to edit; small modules work best.
+- A change to a file is a search-and-replace on its lines, and the lines
+  to find have to be copied exactly. A model that paraphrases them gets
+  its attempt rejected and tries again; one that keeps doing so costs
+  attempts — `autopilot_edits: false` gives it whole files back. Small
+  modules still work best.
+- A length is a request and a stop is a blunt tool. Work cut off at its
+  stop is asked for again without one, which costs an attempt; a task
+  that is really large should be marked large (the Team tab).
 - The verifier is a model. It is only as sharp as your smart tier, and it
   can reject good work or accept weak work. Skim the Changes tab on long
   runs.

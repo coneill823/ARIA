@@ -76,6 +76,16 @@ async function refresh() {
     files.forEach(f => kids.push(card(f.file, '', [], () => openNote(f.path))));
     kCount += files.length;
   }
+  // background jobs given to one agent ("mission strategist to …"): what
+  // each was asked and what it wrote
+  const missions = b.missions || [];
+  if (missions.length) {
+    const mark = { running: '⟳ ', queued: '… ', done: '✓ ', failed: '✗ ' };
+    kids.push(h('div', { class: 'k-head', text: 'missions' }));
+    missions.forEach(m => kids.push(card((mark[m.status] || '') + m.agent, m.task,
+      [badge(m.status, m.status === 'done' ? 'ok' : m.status === 'failed' ? 'bad' : 'model')],
+      () => openNote(m.path))));
+  }
   fill('knowledge', kids, kCount);
 }
 
@@ -156,6 +166,7 @@ function handle(ev) {
       break;
     }
     case 'sources': closeTokens(); line('moved', '⌕ ' + ev.log); break;
+    case 'brain': closeTokens(); line('moved', '⬡ ' + ev.log); break;
     case 'question': closeTokens(); line('quest', '? needs you: ' + ev.questions.join(' | ')); break;
     case 'moved': case 'file_written': closeTokens(); line('moved', '→ ' + ev.to); break;
     case 'error': closeTokens(); line('err', '✗ ' + ev.log); break;

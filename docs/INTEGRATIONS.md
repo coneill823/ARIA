@@ -76,6 +76,67 @@ Set `obsidian_vault` (Settings → Obsidian brain) and she writes into
 
 Every note carries tags and wikilinks, so it joins your graph.
 
+#### The map, and graphify
+
+She also reads the vault back, as a map — the **Brain** page, `aria
+graph`, and her answers about connections. `bin/aria_graph.py` builds it
+from the files alone: no model call, no index on disk, nothing written
+into the vault. It is read again when a note changes and kept in memory
+in between.
+
+![The Brain page](ui-brain.png)
+
+| On the map | From |
+|---|---|
+| a note | every `.md` file under `ARIA/`. With `brain_scope: vault`, every note in the vault — she reads yours then, and still writes only under `ARIA/` |
+| a written connection | a `[[wikilink]]`, an `![[embed]]`, a markdown link to another note; a `#tag` or a `tags:` property joins the notes that carry it |
+| a worked-out connection | a note named in another's text without a link; two notes about the same things. Drawn dashed and said as "mentions" / "about the same things" — her reading, never passed off as a link someone wrote |
+| a note not written yet | a link whose target does not exist |
+| groups, hubs, the unlinked | notes that hang together, the most connected, and the ones nothing links to or from |
+| the way between two notes | the route a person would follow: written links before worked-out ones, a shared tag last |
+
+What she does with it:
+
+- **Answers from it** — "what's in my brain", "what is connected to X",
+  "how is X connected to Y", "what do my notes say about Z": no model
+  involved, so the answer is the map's, not a guess.
+- **Draws on it** (`brain_recall`, on by default) — when a question bears
+  on notes, the passages that do are put in front of the model with it
+  and the reply names the notes it went by; an idea being developed gets
+  the same, and its `research.md` links to those notes. Finding them
+  costs no model call. Her journal is left out (it names every project
+  every day), and so are a project's own papers when the question is
+  about that project.
+
+**[graphify](https://github.com/Graphify-Labs/graphify)** turns a folder
+of code, documents and notes into a knowledge graph, with a model doing
+the extraction for anything that is not code. Her map borrows its
+vocabulary and its file format rather than its machinery, so the two
+meet at a file:
+
+- **Out.** *Export* on the Brain page, or `aria graph export json`,
+  writes `ARIA/brain-graph.json` in the form of graphify's `graph.json`:
+  node-link JSON, every node with `label`, `file_type`, `source_file` and
+  `community`, every link with `relation`, `confidence` (`EXTRACTED` for
+  what is written down, `INFERRED` for what she worked out) and
+  `confidence_score`. `aria graph export canvas` writes
+  `ARIA/Brain map.canvas`, which Obsidian opens as a canvas. The export
+  is always her own map, and the two files are not read back as notes.
+- **In.** Run graphify on the vault yourself and it leaves
+  `graphify-out/graph.json` there. Set `brain_source: graphify`
+  (Settings → Obsidian brain → *Whose map*) and the Brain page and her
+  answers about connections go by that graph instead — concepts, code
+  and all. With no such file she says so and shows her own map.
+
+Two things to know before you do. By graphify's own account, notes and
+documents go to a model for its semantic pass, and left to itself it
+picks a cloud provider if it finds a key for one — `--backend ollama`
+keeps it on your own models. And this hand-off was written from
+graphify's documentation and file format: she does not install or run
+graphify, and it has not been tried here against a graph graphify itself
+produced. If its file is not what its documentation says, she says what
+she could not read and shows her own map instead.
+
 ### Running code
 
 Two different things, with a hard line between them.
@@ -186,6 +247,9 @@ left.
 | [OmniRoute](https://github.com/cheaper-inference/OmniRoute) | Self-hosted AI gateway (1 endpoint, 1400+ models) | Any OpenAI-compatible server is a backend now: `aria settings set backends.omniroute http://localhost:20128`, its key in `ARIA_KEY_OMNIROUTE` (or `backend_keys.omniroute`), then e.g. `aria settings set deep omniroute/auto`. Note: routing to cloud providers leaves your machine — keep tiers local where privacy matters. |
 | [colibri](https://github.com/JustVugg/colibri) | Tiny C engine that streams MoE experts from disk | Another way to run huge models on your 16GB/64GB box: `coli serve` exposes `/v1`, so `aria settings set backends.colibri http://localhost:8338` + `aria settings set deep colibri/<model>`. Candidate replacement for the llama.cpp deep preset if RAM gets tight. |
 | [Soup](https://github.com/MakazhanAlpamys/Soup) | Fine-tune LLMs from one YAML | Two hooks: `soup serve` is OpenAI-compatible (add as a backend), and longer-term you can fine-tune a personal triage model on your own ledger history, export to GGUF, `ollama create`, and point `fast` at it. |
+| [ponytail](https://github.com/DietrichGebert/ponytail) | "The smallest change that fully solves the task" — rules and skills for agents that write too much | **How much she writes.** The principle is built in — the `brevity` setting gives every call a two-line rule, a length and a stop, and the coder goes down its ladder before writing code. The skills themselves are an `engine-only` source: once installed, `ponytail` and `ponytail-review` are offered to the planner on every project (`output_skills`) and can be put on a task from its Team tab. Her rule is two lines, not ponytail's whole prompt: its [own benchmark on a small local model](https://github.com/DietrichGebert/ponytail/blob/main/benchmarks/results/2026-06-15-llama3.2-local.md) (llama3.2 through Ollama) found no stable reduction in what was written, and runs 10–15% slower for the longer prompt. That is also why the lengths here are enforced by the engine — a stop in tokens, edits instead of whole files — rather than left to an instruction. |
+| [agent-skills](https://github.com/addyosmani/agent-skills) | 26 engineering workflows as skills (spec, plan, incremental implementation, test-driven development, review, simplification…) and five specialist agents (accessibility, code review, security, tests, web performance) | An `engine-only` skill source. The skills join the library the planner is offered from; `code-simplification` is one of the `output_skills`; the five agents join the agent library. |
+| [graphify](https://github.com/Graphify-Labs/graphify) | A folder of code, docs and notes as a knowledge graph | **The brain map's vocabulary and file format** — see [The map, and graphify](#the-map-and-graphify). Export her map in its form; show a graph it made instead of hers. Not installed or run by her. |
 | [ECC](https://github.com/affaan-m/ecc) | ~330 skills and ~70 specialist agents for coding harnesses | An `engine-only` skill source (`system/skill-sources.txt`): `aria install-skills` links its skills into `skills-library/` and its `agents/` folder becomes the **agent library**. Autopilot never loads them wholesale — for each project the planner is offered the specialists and skills that fit the goal (a Django project sees `django-reviewer` and `django-patterns`; a marketing one sees `seo-specialist`). For Claude Code itself, install it as a plugin: `/plugin marketplace add https://github.com/affaan-m/ECC`. |
 
 ## Documented — use alongside, not inside
@@ -232,7 +296,8 @@ that holds whatever a model says.**
   or autopilot.
 - The web is read-only and stops at your local network.
 - Git stays on `aria/autopilot`; nothing is forced; merging is yours.
-- The vault is written only under `ARIA/`.
+- The vault is written only under `ARIA/`, and read only there unless
+  you widen the map to your own notes (`brain_scope: vault`).
 - Webhooks, backends, skills and agents are the ones you named.
 - The server binds 127.0.0.1 and has no login — never expose it. It also
   refuses what a web page could send it from your own browser: a foreign

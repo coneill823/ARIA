@@ -319,6 +319,8 @@ def main():
                                                       # their own
                                                       "pace.json",
                                                       "pace.lock",
+                                                      # …and what it wrote
+                                                      "output.jsonl",
                                                       "ollama.log*",
                                                       "config.backup-*"))
     os.makedirs(os.path.join(sandbox, "docs"))      # her window's icon
@@ -1051,6 +1053,110 @@ def main():
                 "all inside ARIA/, traversal neutralised")
     check("obsidian brain", c_brain)
 
+    def c_brain_map():
+        """The vault read back as a map: notes, what connects them, the way
+        from one to another, the notes that bear on a question — without a
+        model call, and without writing anything but the export."""
+        if "slug" not in state:
+            raise SkipTest("develop failed earlier")
+        import aria_graph
+        slug = state["slug"]
+        eng.brain_note(f"selftest: the solar panel belongs to [[{slug}]] — "
+                       "a small panel keeps the feeder battery charged")
+        calls_before = len(eng.output_rows())
+        aria_graph.FRESH = 0.0              # (the checks write, then ask)
+        view = eng.brain_graph_view(force=True)
+        assert view["ready"] and view["source"] == "aria" \
+            and view["scope"] == "aria", view.get("why")
+        by_label = {n["label"]: n for n in view["nodes"]}
+        hub = by_label.get(slug)
+        assert hub and hub["type"] == "project", "the project hub is not on the map"
+        papers = [n for n in view["nodes"] if n.get("type") == "document"]
+        assert papers, "the project's papers are not on the map"
+        assert "my own note" not in by_label, \
+            "a note outside her folder was read with brain_scope: aria"
+        rels = {l[2] for l in view["links"]}
+        assert "references" in rels, rels
+        s = view["summary"]
+        assert s["notes"] >= 4 and s["links"] >= 3 and s["communities"] \
+            and s["hubs"][0]["degree"] >= 2, s
+        # asked the way it is said: answered from the map
+        out = eng.perform(eng.detect_intent("what's in my brain?"),
+                          source="selftest")
+        assert out["action"] == "brain-summary" \
+            and f"{s['notes']} notes of mine" in out["say"], out
+        out = eng.perform(eng.detect_intent(
+            f"what is connected to {slug.replace('-', ' ')}?"),
+            source="selftest")
+        assert out["action"] == "brain-explain" and out["focus"] == hub["id"] \
+            and "links to" in out["say"], out
+        panel = next(n for n in view["nodes"] if "solar panel" in n["label"])
+        way = eng.brain_path(panel["id"], papers[0]["id"])
+        assert len(way["steps"]) >= 3 and way["steps"][0]["id"] == panel["id"] \
+            and "steps apart" in way["say"], way
+        info = eng.brain_node(hub["id"])
+        assert info["text"] and info["open"].startswith("obsidian://open?") \
+            and info["groups"], info
+        # a question the notes bear on is given the passage that does
+        notes = eng.brain_recall("how is the feeder battery kept charged, "
+                                 "with a solar panel?", wait=True)
+        assert notes and "solar panel" in notes[0]["name"] \
+            and "battery" in notes[0]["text"], notes
+        assert eng.brain_recall("what is the capital of france", wait=True) == []
+        set_config(sandbox, brain_recall="false")
+        try:
+            assert eng.brain_recall("the feeder battery and the solar panel",
+                                    wait=True) == []
+        finally:
+            set_config(sandbox, brain_recall="true")
+        # the whole vault, when asked: the owner's note is read, not written
+        mine = os.path.join(vault, "my own note.md")
+        open(mine, "w").write(f"mine — see [[{slug}]]\n")
+        whole = eng.brain_graph_view(scope="vault", force=True)
+        labels = {n["label"] for n in whole["nodes"]}
+        assert "my own note" in labels and open(mine).read().startswith("mine")
+        # the export: graphify's graph.json form, inside her folder only
+        outside = sorted(f for f in os.listdir(vault) if f != "ARIA")
+        dest = eng.brain_export("json")
+        assert str(dest) == os.path.join(os.path.realpath(vault), "ARIA",
+                                         "brain-graph.json"), dest
+        data = json.load(open(dest))
+        assert {"directed", "multigraph", "graph", "nodes", "links"} <= set(data)
+        assert all({"id", "label", "file_type", "source_file", "community"}
+                   <= set(n) for n in data["nodes"])
+        assert all({"source", "target", "relation", "confidence",
+                    "confidence_score"} <= set(l)
+                   and l["confidence"] in ("EXTRACTED", "INFERRED", "AMBIGUOUS")
+                   for l in data["links"])
+        canvas = json.load(open(eng.brain_export("canvas")))
+        assert canvas["nodes"] and all(n["type"] in ("file", "text", "group")
+                                       for n in canvas["nodes"])
+        again = eng.brain_graph_view(force=True)
+        assert len(again["nodes"]) == len(view["nodes"]), \
+            "the exported files were read back as notes"
+        assert sorted(f for f in os.listdir(vault) if f != "ARIA") == outside
+        # a graph graphify made of the vault is read in the same form
+        _, about = eng.brain_map(source="graphify")
+        assert about["source"] == "aria" and "graphify" in about["note"], about
+        os.makedirs(os.path.join(vault, "graphify-out"))
+        shutil.copy(dest, os.path.join(vault, "graphify-out", "graph.json"))
+        try:
+            theirs, about = eng.brain_map(source="graphify")
+            assert about["source"] == "graphify" and not about["note"] \
+                and len(theirs["nodes"]) == len(data["nodes"]) \
+                and len(theirs["links"]) == len(data["links"]), about
+        finally:
+            shutil.rmtree(os.path.join(vault, "graphify-out"))
+        assert len(eng.output_rows()) == calls_before, \
+            "reading the map cost a model call"
+        return (f"{s['notes']} notes and {s['links']} connections mapped in "
+                f"{len(s['communities'])} group(s) with no model call; "
+                "summary, a note's connections and the way between two "
+                "answered from it; the note that bears on a question found; "
+                "exported in graphify's form and as a canvas, inside ARIA/ "
+                "only; a graphify graph read back")
+    check("brain — the map of the vault", c_brain_map)
+
     def c_board():
         if "slug" not in state:
             raise SkipTest("develop failed earlier")
@@ -1598,6 +1704,137 @@ def main():
                    "more through")
                 + (f"; a later step was held up — {snag}" if snag else ""))
     check("autopilot — gate to report", c_autopilot)
+
+    def c_output():
+        """Every kind of answer has a length; the model is told it in a
+        few lines and stopped behind it; what was written is counted."""
+        cfg = eng.config()
+        full = dict(cfg, brevity="full")
+        b = eng.brief("research", full)
+        assert b["rule"].startswith("OUTPUT RULES") \
+            and "At most 500 words" in b["rule"] and b["tokens"] == 2200 \
+            and b["reasons"] is False, b
+        assert len(b["rule"].split()) < 80, "the rule itself must stay short"
+        j = eng.brief("triage", full, as_json=True)
+        assert "Only the JSON" in j["rule"] and j["tokens"] == 260, j
+        off = eng.brief("research", dict(cfg, brevity="off"))
+        assert off["rule"] == "" and off["tokens"] is None \
+            and off["reasons"] is True, off
+        lite = eng.brief("research", dict(cfg, brevity="lite"))
+        ultra = eng.brief("research", dict(cfg, brevity="ultra"))
+        assert lite["tokens"] > b["tokens"] > ultra["tokens"] \
+            and ultra["words"] == 300 and "No hedging" in ultra["rule"], \
+            (lite, ultra)
+        # a task: its agent's measure, scaled by the size the plan gave it
+        scribe = {"words": 600}
+        small = ap._task_limits({"size": "small"}, scribe, full)
+        large = ap._task_limits({"size": "large"}, scribe, full)
+        assert small == (240, 1200) and large == (1500, 0), (small, large)
+        assert ap._task_limits({"size": "small", "over_limit": True},
+                               scribe, full) == (240, 0), \
+            "an attempt after one that was stopped must not be stopped again"
+        assert ap._task_limits({"size": "small"}, scribe,
+                               dict(cfg, brevity="off")) == (0, 0)
+        # what the run so far wrote is on record, by kind and by agent
+        rep = eng.output_report(0)
+        kinds = {k["name"]: k for k in rep["kinds"]}
+        assert rep["total"]["calls"] >= 4 and rep["total"]["tokens"] > 0, rep
+        assert {"triage", "research", "plan"} <= set(kinds), sorted(kinds)
+        assert all(r.get("level") == cfg["brevity"] for r in eng.output_rows()
+                   if r.get("kind") in ("research", "plan")), \
+            "the brevity level is not recorded with the calls"
+        text = eng.output_text(0)
+        assert "calls wrote about" in text and "kind" in text, text
+        detail = (f"{len(eng.KINDS)} kinds of call each with a length; off / "
+                  "lite / full / ultra scale it; a task is sized by its "
+                  f"plan; {rep['total']['calls']} calls so far wrote about "
+                  f"{rep['total']['tokens']:,} tokens, counted by kind")
+        if MOCK:
+            with urllib.request.urlopen(os.environ["ARIA_OLLAMA_URL"]
+                                        + "/mock/calls", timeout=10) as r:
+                calls = json.load(r)["calls"]
+            ruled = [c for c in calls if c.get("rules")]
+            assert len(ruled) >= 0.9 * len(calls) and calls, \
+                f"only {len(ruled)} of {len(calls)} calls carried the rule"
+            assert any(c.get("words") == "500" for c in calls), \
+                "the research call was not told its length"
+            stops = [c.get("num_predict") for c in calls]
+            assert 260 in stops and any(s and s > 260 for s in stops), stops
+            detail += "; every call carried the rule and a stop"
+        return detail
+    check("output — a length for every answer", c_output)
+
+    def c_team():
+        """Agents are part of a project: who is on it, what each wrote,
+        and a task that has not started given to someone else."""
+        if "active" not in state:
+            raise SkipTest("the autopilot check failed earlier")
+        slug = state["active"]
+        team = eng.project_team(slug)
+        assert team["agents"], "nobody is on the team after a planned batch"
+        names = {a["name"] for a in team["agents"]}
+        plan = ap._plan(slug)
+        assert names == {t["agent"] for t in plan["tasks"]
+                         + ap._archived(ap._auto(slug))} & names and names
+        assert all(a["role"] for a in team["agents"])
+        worked = [a for a in team["agents"] if a["tasks"]["done"]]
+        if worked:                          # (real models may verify none)
+            assert worked[0]["tokens"] > 0 and worked[0]["calls"] > 0, worked[0]
+        assert team["sizes"] == ["small", "medium", "large"] \
+            and len(team["names"]) >= 4 and team["written"]["total"]["calls"]
+        assert "the " + team["agents"][0]["name"] in eng.team_text(slug)
+        got = eng.detect_intent(f"who is working on {slug.replace('-', ' ')}?")
+        assert got == {"action": "team", "slug": slug}, got
+        todo = team["open"]
+        if not todo:
+            return (f"{len(team['agents'])} agent(s) on the team with what "
+                    "each wrote; no task left that has not started")
+        task = todo[-1]
+        was = (task["agent"], task["size"])
+        other = next(n for n in ("critic", "scribe", "coder", "researcher")
+                     if n != task["agent"] and n in team["names"])
+        done = eng.autopilot_assign(slug, task["id"], agent=other,
+                                    size="small", via="selftest")
+        assert done["agent"] == other and done["size"] == "small" \
+            and {"agent", "size"} <= set(done["assigned_by"]), done
+        seen = next(t for t in eng.project_team(slug)["open"]
+                    if t["id"] == task["id"])
+        assert seen["agent"] == other and seen["size"] == "small", seen
+        on_board = next(t for t in ap.view(slug)["plan"]["tasks"]
+                        if t["id"] == task["id"])
+        assert on_board["agent"] == other, "the board does not show it"
+        for kwargs, why in (({"agent": "wizard"}, "no agent called"),
+                            ({"size": "huge"}, "small, medium or large"),
+                            ({"skills": ["no-such-skill"]}, "not installed")):
+            try:
+                eng.autopilot_assign(slug, task["id"], **kwargs)
+                raise AssertionError(f"{kwargs} was accepted")
+            except ValueError as exc:
+                assert why in str(exc), exc
+        started = next((t for t in plan["tasks"] + ap._archived(ap._auto(slug))
+                        if t["status"] != "todo"), None)
+        if started:
+            try:
+                eng.autopilot_assign(slug, started["id"], agent=other)
+                raise AssertionError("a task that had started was given away")
+            except ValueError as exc:
+                assert "not started" in str(exc), exc
+        # by chat, and back to where the plan had it
+        got = eng.detect_intent(
+            f"give {task['id']} in {slug.replace('-', ' ')} to the {was[0]}")
+        assert got and got["action"] == "assign" and got["slug"] == slug \
+            and got["task"] == task["id"] and got["agent"] == was[0], got
+        out = eng.perform(got, source="selftest")
+        assert f"goes to the {was[0]} now" in out["say"], out
+        eng.autopilot_assign(slug, task["id"], size=was[1], via="selftest")
+        back = next(t for t in eng.project_team(slug)["open"]
+                    if t["id"] == task["id"])
+        assert (back["agent"], back["size"]) == was, back
+        return (f"{len(team['agents'])} agent(s) on the team with what each "
+                f"wrote; {task['id']} given to the {other} as a small task "
+                "and shown at once on the board; an unknown agent, size or "
+                "skill and a started task refused; given back by chat")
+    check("team — part of the project", c_team)
 
     def c_autopilot_full():
         """The whole recursive loop to its natural end — only practical
@@ -2623,14 +2860,19 @@ def test_escape():
         wait_http(base + "/api/health")
 
         def c_pages():
-            pages = ("/", "/projects", "/board", "/agents", "/orb",
-                     "/settings")
+            # (/agents and /orb are pages that were folded into others:
+            # an old bookmark still lands in the app)
+            pages = ("/", "/projects", "/board", "/brain", "/settings",
+                     "/agents", "/orb")
             for p in pages:
                 with urllib.request.urlopen(base + p, timeout=10) as r:
                     assert r.status == 200, f"{p} -> {r.status}"
                     html = r.read().decode()
                 assert 'id="sidebar"' in html, f"{p} lacks the app shell"
-            for asset in ("/ui/app.css", "/ui/app.js"):
+                assert 'id="view-brain"' in html \
+                    and 'data-view="agents"' not in html, \
+                    f"{p}: the Brain page is missing, or Agents is back"
+            for asset in ("/ui/app.css", "/ui/app.js", "/ui/js/brain.js"):
                 with urllib.request.urlopen(base + asset, timeout=10) as r:
                     assert r.status == 200 and len(r.read()) > 500
             return f"{', '.join(pages)} all serve the one app shell"
@@ -2684,12 +2926,52 @@ def test_escape():
                 headers={"Content-Type": "audio/wav"})
             with urllib.request.urlopen(req, timeout=30) as r:
                 assert json.load(r)["text"].startswith("heard ")
+            # the map of the brain, a note of it, a way through it
+            with urllib.request.urlopen(base + "/api/brain/graph",
+                                        timeout=30) as r:
+                graph = json.load(r)
+            assert graph["ready"] and graph["nodes"] and graph["summary"], \
+                graph.get("why")
+            first = graph["nodes"][0]["id"]
+            with urllib.request.urlopen(
+                    base + "/api/brain/node?id=" + urllib.parse.quote(first),
+                    timeout=15) as r:
+                assert json.load(r)["node"]["id"] == first
+            if len(graph["nodes"]) > 1:
+                with urllib.request.urlopen(
+                        f"{base}/api/brain/path?from="
+                        f"{urllib.parse.quote(first)}&to="
+                        + urllib.parse.quote(graph["nodes"][1]["id"]),
+                        timeout=15) as r:
+                    assert "say" in json.load(r)
+            try:
+                urllib.request.urlopen(base + "/api/brain/node?id=no-such",
+                                       timeout=15)
+                raise AssertionError("a note that is not there was served")
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 404
+            code, body = post("/api/brain/export", {"what": "everything"})
+            assert code == 400, (code, body)
+            # what was written, by kind of call
+            with urllib.request.urlopen(base + "/api/output?days=0",
+                                        timeout=15) as r:
+                written = json.load(r)
+            assert "total" in written and isinstance(written["kinds"], list)
             slug = state.get("active")
             if slug:
                 with urllib.request.urlopen(
                         f"{base}/api/project?slug={slug}", timeout=15) as r:
                     view = json.load(r)
                 assert "roadmap" in view and "milestones" in view["roadmap"]
+                with urllib.request.urlopen(
+                        f"{base}/api/project/team?slug={slug}",
+                        timeout=15) as r:
+                    team = json.load(r)
+                assert team["slug"] == slug and "agents" in team \
+                    and "open" in team, team
+                code, body = post("/api/project/assign", {
+                    "slug": slug, "id": "t999", "agent": "critic"})
+                assert code in (400, 404) and "t999" in body, (code, body)
                 with urllib.request.urlopen(
                         f"{base}/api/project/live?slug={slug}",
                         timeout=15) as r:
@@ -2817,10 +3099,11 @@ def test_escape():
             with urllib.request.urlopen(req, timeout=10) as r:
                 assert r.status == 200
             return "state, board, health, config, agents, skills, " \
-                   "projects, project view, files, runner, voice, kept " \
-                   "outputs, a file's changes; settings saved to your " \
-                   "own file; task answers, path traversal and requests " \
-                   "from other sites refused"
+                   "projects, project view, its team, files, runner, " \
+                   "voice, kept outputs, a file's changes, the brain map, " \
+                   "what was written; settings saved to your own file; " \
+                   "task answers, path traversal and requests from other " \
+                   "sites refused"
         check("api endpoints", c_api)
 
         def c_chat_http():

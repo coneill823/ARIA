@@ -39,7 +39,7 @@ inventing document structures.
 ### The local app works the same folders
 
 `bin/aria ui` and its autopilot drive this pipeline on the user's local
-models. Two things follow for you:
+models. Three things follow for you:
 
 - **Approval in the app is approval.** The Approve button, "approve
   <slug>" in its chat, or `aria approve <slug>` writes `requirements.md`

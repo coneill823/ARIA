@@ -1,12 +1,12 @@
 // The Projects view: pick a project, pass it through the gate, and watch
-// autopilot work it — Kanban board, Gantt chart, live activity, the files
-// themselves, the brief she wrote for herself, every change with its
-// reasoning, and every run's report.
+// autopilot work it — Kanban board, the team she put on it, Gantt chart,
+// live activity, the files themselves, the brief she wrote for herself,
+// every change with its reasoning, and every run's report.
 
 import { $, $$, h, clear, api, stream, bus, md, modal, confirmBox, toast,
          badge, ago, title, resolvePath, store } from './core.js';
 
-const TABS = ['kanban', 'gantt', 'live', 'files', 'run', 'brief', 'business', 'changes', 'report'];
+const TABS = ['kanban', 'team', 'gantt', 'live', 'files', 'run', 'brief', 'business', 'changes', 'report'];
 const PALETTE = ['#45d6ff', '#4ade80', '#fbbf24', '#c084fc', '#fb7185',
                  '#34d399', '#f97316', '#60a5fa'];
 const PHASE_SAY = { assessing: 'Taking stock of the project…',
@@ -34,6 +34,9 @@ let runInfo = null, runText = '', runNext = 0, runTimer = null, runStamp = 0;
 let checkRes = null, checking = false;
 // business: the plan's text is fetched when it changes, not with every poll
 let bizText = '', bizKey = '';
+// team: who works on the project and what each wrote — fetched when the
+// tab is shown and again whenever the plan moves
+let teamInfo = null, teamKey = '', teamStamp = 0, teamError = '', benchAll = false;
 
 const fmtDur = s => {
   if (s > 0 && s < 1) return '<1s';
@@ -63,7 +66,7 @@ const timeNote = t => t.took ? 'took ' + fmtDur(t.took)
   : ['inprogress', 'reviewing'].includes(t.status) && t.elapsed
     ? fmtDur(t.elapsed) + ' so far' + (t.predict ? ' (≈ ' + fmtDur(t.predict) + ')' : '')
   : t.predict ? '≈ ' + fmtDur(t.predict)
-  : t.status === 'todo' ? 'size ' + (t.est_hours || 1) : '';
+  : t.status === 'todo' ? (t.size || 'medium') : '';
 
 // ------------------------------------------------------------ loading
 
@@ -131,12 +134,14 @@ async function pollLive() {
   try { lv = await api.get('/api/project/live?slug=' + encodeURIComponent(cur)); }
   catch { return; }
   if (lv.slug !== cur) return;
+  // (who does a task is in it too: a task given to someone else in chat
+  // shows here without waiting for the slow poll)
+  const mark = t => t.id + t.status + t.attempts + (t.needs_human ? '?' : '')
+    + '/' + (t.agent || '') + '/' + (t.model || '') + '/' + (t.size || '');
   const before = JSON.stringify([data.state.status, data.state.phase,
-    (data.state.current || {}).id, data.state.waiting,
-    data.plan.tasks.map(t => t.id + t.status + t.attempts + (t.needs_human ? '?' : ''))]);
+    (data.state.current || {}).id, data.state.waiting, data.plan.tasks.map(mark)]);
   const after = JSON.stringify([lv.state.status, lv.state.phase,
-    (lv.state.current || {}).id, lv.state.waiting,
-    lv.tasks.map(t => t.id + t.status + t.attempts + (t.needs_human ? '?' : ''))]);
+    (lv.state.current || {}).id, lv.state.waiting, lv.tasks.map(mark)]);
   data.state = lv.state;
   data.activity = lv.activity;
   data.live = lv.live;
@@ -275,6 +280,7 @@ function forget() {                 // everything that belongs to one project
   allChanges = null; ganttOpen = new Set(); openDirs = new Set();
   liveOuts = []; liveSel = null; fileHist = null; fileDiff = null; fileMode = 'file';
   runInfo = null; runText = ''; runNext = 0; checkRes = null; checking = false;
+  teamInfo = null; teamKey = ''; teamError = ''; benchAll = false;
   clearTimeout(runTimer);
 }
 
@@ -355,18 +361,20 @@ function render(force = false) {
   }
   const s = JSON.stringify([tab, data.approved, data.state.status, data.state.phase,
     data.state.waiting, data.state.iteration, (data.state.current || {}).id,
-    data.plan.tasks.map(t => [t.id, t.status, t.attempts, !!t.needs_human]),
+    data.plan.tasks.map(t => [t.id, t.status, t.attempts, !!t.needs_human,
+                              t.agent, t.model, t.size]),
     data.changes.length, data.report.length, data.assessment.length,
     data.memory.length, data.steering.length, (data.reports || []).length,
     (data.history || []).length, data.pace, fileSet.size, fileSel,
     !!fileView && fileView.path, showRecords, reportSel, !!allChanges,
     [...ganttOpen].join(), [...openDirs].join(), runStamp, checking,
     (data.review || '').length, (data.state.refine || {}).stage,
-    data.business || null, bizText.length]);
+    data.business || null, bizText.length, teamStamp, benchAll]);
   if (!force && s === sig) { if (tab === 'live') updateLive(); return; }
   sig = s;
   const keep = body.scrollTop;
-  clear(body, notices(), ({ kanban, gantt, live, files, run: runTab, brief, business, changes, report })[tab]());
+  clear(body, notices(), ({ kanban, team, gantt, live, files, run: runTab, brief, business,
+                            changes, report })[tab]());
   if (tab === 'run') afterRunDraw();
   body.scrollTop = keep;
   if (tab === 'live') updateLive();
@@ -490,6 +498,231 @@ function kanban() {
     col.append(cards);
     return col;
   }));
+}
+
+// ---- team
+//
+// Who works on this project. For every task the planner picks an agent, a
+// model and a size — together they decide how much gets written to do it —
+// and what each agent then wrote is counted here, so a choice can be
+// judged by its result. A task that has not started is yours to give to
+// someone else. (There is no Agents page any more: an agent that is not
+// on a project has nothing to show.)
+
+const KIND_SAY = { task: 'doing the tasks', plan: 'planning the batches',
+  verify: 'checking each task', assess: 'taking stock', roadmap: 'the roadmap',
+  memory: 'the project memory', audit: 'auditing against the goal',
+  review: 'reviewing the code', summary: 'the reports', chat: 'chat',
+  research: 'research', proposal: 'the proposed plan', business: 'the business plan',
+  actions: 'who does what', triage: 'triage', queries: 'search queries',
+  answer: 'answers from the web', page: 'reading web pages' };
+const SIZE_SAY = { small: 'a few lines changed, or a short file',
+                   medium: 'one piece of ordinary length',
+                   large: 'a long piece — no stop is set on its length' };
+const num = n => Math.round(n || 0).toLocaleString('en');
+const none = text => h('div', { class: 'dim', text });
+
+async function loadTeam(force = false) {
+  if (!cur || !data) return;
+  const key = cur + '|' + data.plan.tasks.map(t => [t.id, t.status, t.attempts, t.agent,
+    t.model || '', t.size || '', (t.skills || []).join('+')].join(':')).join('|')
+    + '|' + (data.history || []).length;
+  if (!force && key === teamKey) return;
+  teamKey = key;                   // also when it fails: no retry on every draw
+  const slug = cur;
+  try {
+    const got = await api.get('/api/project/team?slug=' + encodeURIComponent(slug));
+    if (slug !== cur) return;
+    teamInfo = got; teamError = '';
+  } catch (e) {
+    if (slug !== cur) return;
+    teamError = e.message || 'the server did not answer';
+  }
+  teamStamp++;
+  if (visible && tab === 'team') render(true);
+}
+
+// The owner's own choice for a task that has not started. It holds: she
+// does not put another agent or a bigger model in its place.
+async function giveTask(t, change) {
+  try {
+    const now = (await api.post('/api/project/assign', { slug: cur, id: t.id, ...change })).task;
+    // shown as it now stands at once, not when the next poll comes round
+    const row = teamInfo && teamInfo.open.find(o => o.id === now.id);
+    if (row) Object.assign(row, { agent: now.agent, model: now.model || '', size: now.size,
+                                  skills: now.skills || [], assigned_by: now.assigned_by || [] });
+    toast(now.id + ' — ' + now.agent + ', ' + (now.model ? modelName(now.model) : 'its own model')
+      + ', ' + now.size + ((now.skills || []).length ? ', with ' + now.skills.join(', ') : '')
+      + (data.state.status === 'running' ? ' — from her next step on.' : '.'), 'good', 5000);
+  } catch (e) { toast(e.message, 'bad', 9000); }
+  bus.emit('projects:changed', cur);
+  refresh(true);
+}
+
+function pickSkills(t, all) {
+  const chosen = new Set(t.skills || []);
+  const filter = h('input', { placeholder: 'filter ' + all.length + ' installed skills…' });
+  const rows = h('div', { class: 'skill-pick' });
+  const draw = () => {
+    const q = filter.value.trim().toLowerCase();
+    const hits = all.filter(s => chosen.has(s) || !q || s.toLowerCase().includes(q))
+      .sort((a, b) => chosen.has(b) - chosen.has(a) || a.localeCompare(b));
+    clear(rows, hits.slice(0, 80).map(s => {
+      const cb = h('input', { type: 'checkbox' });
+      cb.checked = chosen.has(s);
+      cb.onchange = () => {
+        if (!cb.checked) { chosen.delete(s); return; }
+        if (chosen.size >= 3) {
+          cb.checked = false;
+          toast('Three at most — each skill is read in full before the task starts.');
+          return;
+        }
+        chosen.add(s);
+      };
+      return h('label', { class: 'gopt' }, cb, ' ' + s);
+    }), hits.length > 80 ? h('div', { class: 'hint', text: (hits.length - 80) + ' more — type to narrow them down' }) : null);
+  };
+  filter.oninput = draw;
+  draw();
+  modal('Skills for ' + t.id + ' — ' + t.title, h('div', {},
+    h('p', { class: 'hint', text: 'Know-how loaded into the prompt for this one task. Three at most: each is read in full before the task starts, and every word of it is read by the model again on each attempt.' }),
+    filter, rows), {
+    actions: [{ label: chosen.size ? 'Use these' : 'Use none', kind: 'primary',
+                run: close => { close(); giveTask(t, { skills: [...chosen] }); } }] });
+  filter.focus();
+}
+
+function teamCard(a, most) {
+  const t = a.tasks;
+  const counts = [[t.done, 'done'], [t.active, 'in hand'], [t.todo, 'to do'],
+                  [t.failed, 'failed'], [t.skipped, 'skipped']]
+    .filter(([n]) => n).map(([n, w]) => n + ' ' + w).join(' · ');
+  return h('div', { class: 'tm-agent' + (t.active ? ' busy' : '') },
+    h('h3', {}, '⬡ ' + a.name, ' ',
+      a.model ? h('span', { class: 'badge model' + (isGiant(a.model) ? ' giant' : ''),
+        title: 'the model this agent runs on unless a task says otherwise',
+        text: modelName(a.model) }) : null,
+      a.library ? badge(a.source || 'library') : null),
+    h('div', { class: 'role', text: a.role }),
+    a.delivers ? h('div', { class: 'tm-del',
+        title: 'how this agent\'s work arrives — the planner takes the agent whose work arrives shortest and still does the job' },
+      h('b', { text: 'delivers ' }), a.delivers,
+      a.words ? h('span', { class: 'dim', text: ' · about ' + a.words + ' words for a medium task' }) : null) : null,
+    h('div', { class: 'tm-count', text: counts || 'no tasks' }),
+    a.tokens ? h('div', { class: 'tm-wrote' },
+      h('div', { class: 'tm-bar', title: 'tokens written per finished task, beside the agent here that writes the most' },
+        h('i', { style: { width: Math.max(3, Math.round(100 * (a.per_task || 0) / most)) + '%' } })),
+      h('span', { text: num(a.tokens) + ' tokens written'
+        + (a.per_task ? ' · ' + num(a.per_task) + ' a finished task' : '')
+        + (a.seconds ? ' · ' + fmtDur(a.seconds) : '') }),
+      a.cut ? h('span', { class: 'tm-cut',
+        title: 'answers that reached the length set for them and were stopped there',
+        text: ' · ' + a.cut + ' stopped at the limit' }) : null) : null);
+}
+
+function teamOpen(tm) {
+  if (!tm.open.length)
+    return none(data.plan.tasks.length
+      ? 'Every task in this batch has started or is over. The next batch can be changed here as soon as it is planned.'
+      : 'Nothing is planned yet.');
+  const pick = (t, key, options, current, tip) => {
+    const mine = (t.assigned_by || []).includes(key);
+    const sel = h('select', { class: 'tm-sel' + (mine ? ' mine' : ''),
+      title: mine ? 'your choice — she leaves it as you set it' : tip,
+      onchange: () => giveTask(t, { [key]: sel.value }) });
+    const known = options.some(o => o.value === current);
+    for (const o of known ? options : [{ value: current, label: modelName(current) }, ...options])
+      sel.append(h('option', { value: o.value, text: o.label, selected: o.value === current }));
+    return sel;
+  };
+  return h('table', { class: 'tm-open' },
+    h('tr', {}, ['task', 'agent', 'model', 'size', 'skills'].map(n => h('th', { text: n }))),
+    tm.open.map(t => h('tr', {},
+      h('td', {},
+        h('button', { class: 'tm-task', title: t.why || 'open the task',
+                      onclick: () => openTask(findTask(t.id)) },
+          h('span', { class: 'tid', text: t.id }), ' ' + t.title),
+        t.needs_human ? badge('needs you', 'ask') : null),
+      h('td', {}, pick(t, 'agent', tm.names.map(n => ({ value: n, label: n })), t.agent,
+                       'who does it')),
+      h('td', {}, pick(t, 'model', tm.models, t.model || '', 'which model writes it')),
+      h('td', {}, pick(t, 'size', tm.sizes.map(z => ({ value: z, label: z })), t.size,
+                       SIZE_SAY[t.size] || '')),
+      h('td', {}, (t.skills || []).map(sk => badge(sk, 'skill')),
+        h('button', { class: 'btn small ghost', disabled: !tm.skills.length,
+          title: tm.skills.length ? 'the know-how this task loads'
+            : 'no skills are installed — bin/aria install-skills',
+          text: (t.skills || []).length ? 'change' : '+ skill',
+          onclick: () => pickSkills(t, tm.skills) })))));
+}
+
+function teamWritten(tm) {
+  const tot = tm.written.total, kinds = tm.written.kinds;
+  if (!tot.calls)
+    return none('Nothing on record yet — every answer a model gives for this project is counted from the first.');
+  const top = Math.max(1, ...kinds.map(k => k.tokens));
+  const share = tot.tokens ? Math.round(100 * tot.thought / tot.tokens) : 0;
+  const ch = tm.changed, changed = ch.edit + ch.file;
+  return h('div', {},
+    h('div', { class: 'tm-total' }, h('b', { text: num(tot.tokens) }),
+      ' tokens in ' + tot.calls + ' answer' + (tot.calls === 1 ? '' : 's')
+      + ' · ' + num(tot.per_call) + ' an answer'
+      + (share ? ' · ' + share + '% of it reasoning' : '')
+      + (tot.seconds ? ' · ' + fmtDur(tot.seconds) : '')),
+    h('table', { class: 'tm-kinds' }, kinds.map(k => h('tr', {},
+      h('td', { class: 'k-name', text: KIND_SAY[k.name] || k.name }),
+      h('td', { class: 'k-bar' }, h('div', { class: 'tm-bar' },
+        h('i', { style: { width: Math.max(2, Math.round(100 * k.tokens / top)) + '%' } }))),
+      h('td', { class: 'k-num', text: num(k.tokens) }),
+      h('td', { class: 'k-note', text: k.calls + ' × ' + num(k.per_call)
+        + (k.cut ? ' · ' + k.cut + ' stopped at the limit' : '') })))),
+    h('div', { class: 'hint tm-foot' },
+      changed ? 'Files changed: ' + ch.edit + ' by sending only the lines that change, '
+        + ch.file + ' sent whole. ' : '',
+      tm.brevity === 'off' ? 'No length is set for her answers (“How much she writes” is off). '
+        : 'Her answers are held to the “' + tm.brevity + '” length. ',
+      h('a', { href: '/settings', dataset: { view: 'settings' }, text: 'Change it in Settings' })));
+}
+
+function teamBench(tm) {
+  const rows = benchAll ? tm.available : tm.available.slice(0, 6);
+  return h('div', {},
+    h('p', { class: 'hint', text: 'Give one of them a task above — or ask for something outside the plan in chat: “ask the critic to review the plan”.' }),
+    rows.length ? rows.map(a => h('div', { class: 'tm-row' },
+      h('div', {}, h('b', { text: '⬡ ' + a.name }), ' ',
+        a.model ? h('span', { class: 'badge model' + (isGiant(a.model) ? ' giant' : ''), text: modelName(a.model) }) : null,
+        a.library ? badge(a.source || 'library') : null),
+      h('div', { class: 'role', text: a.role.length > 170 ? a.role.slice(0, 169) + '…' : a.role }),
+      a.delivers ? h('div', { class: 'tm-del' }, h('b', { text: 'delivers ' }), a.delivers) : null))
+      : none('Every agent there is has work on this project.'),
+    tm.available.length > rows.length ? h('button', { class: 'btn small ghost',
+      text: 'show all ' + tm.available.length,
+      onclick: () => { benchAll = true; render(true); } }) : null);
+}
+
+function team() {
+  loadTeam();
+  const tm = teamInfo && teamInfo.slug === cur ? teamInfo : null;
+  if (!tm)
+    return h('div', { class: 'empty' }, teamError
+      ? [h('div', { class: 'big', text: 'The team could not be loaded' }), teamError,
+         h('div', { style: { marginTop: '14px' } },
+           h('button', { class: 'btn', text: 'Try again', onclick: () => loadTeam(true) }))]
+      : 'Loading…');
+  const most = Math.max(1, ...tm.agents.map(a => a.per_task || 0));
+  const on = tm.agents.length
+    ? h('div', { class: 'tm-agents' }, tm.agents.map(a => teamCard(a, most)))
+    : none(data.approved
+      ? 'Nobody has been given work yet. When she plans the first batch she picks, for every task, the agent whose work arrives shortest and still does the job — and a model and a size to go with it.'
+      : 'The team is picked when the plan is approved and its first batch is planned.');
+  return h('div', { id: 'team' },
+    panel('On this project', on,
+      h('span', { class: 'hint', text: 'an agent, a model and a size for every task — together they decide how much gets written' })),
+    panel('Not started — yours to give to someone else', teamOpen(tm),
+      tm.open.length ? h('span', { class: 'hint', text: 'what you set, she leaves as you set it' }) : null),
+    h('div', { class: 'tm-split' },
+      panel('Where the writing went', teamWritten(tm)),
+      panel('Could also be given work', teamBench(tm))));
 }
 
 // ---- gantt
@@ -1640,6 +1873,10 @@ async function openTask(t) {
       h('dt', { text: 'agent' }), h('dd', { text: t.agent }),
       h('dt', { text: 'model' }), h('dd', { text: (model === 'agent default' ? model : modelName(model))
         + (t.model_why ? ' — ' + t.model_why : '') }),
+      t.size ? [h('dt', { text: 'size' }), h('dd', { text: t.size + ' — ' + (SIZE_SAY[t.size] || '') })] : null,
+      (t.assigned_by || []).length ? [h('dt', { text: 'set by you' }), h('dd', { text: 'its ' + t.assigned_by.join(', ') + ' — she leaves that as you set it' })] : null,
+      t.tokens ? [h('dt', { text: 'wrote' }), h('dd', { text: num(t.tokens) + ' tokens'
+        + (t.attempts > 1 ? ' over ' + t.attempts + ' attempts' : '') })] : null,
       t.milestone ? [h('dt', { text: 'towards' }), h('dd', { text: t.milestone + ' — '
         + ((((data.roadmap || {}).milestones || []).find(m => m.id === t.milestone) || {}).title || '') })] : null,
       h('dt', { text: 'skills' }), h('dd', { text: (t.skills || []).join(', ') || '—' }),
@@ -1653,10 +1890,14 @@ async function openTask(t) {
     h('div', { class: 'section-h', text: 'What to produce' }),
     h('p', { text: t.detail || '—' }),
     h('div', { id: 'task-out' }));
+  // who does it is the owner's to change for as long as it has not started
+  const give = t.status === 'todo' && !t.archived
+    ? [{ label: 'Give it to someone else', run: close => { close(); setTab('team'); } }] : [];
   modal(t.id + ' — ' + t.title, body, { wide: true, actions: gated ? [
+    ...give,
     { label: 'Skip it', run: close => decideTask(t, false, note.value.trim(), close) },
     { label: '✓ Approve', kind: 'primary', run: close => decideTask(t, true, note.value.trim(), close) },
-  ] : [] });
+  ] : give });
   if (!t.attempts) return;                       // nothing has been run yet
   try {
     const r = await api.get('/api/file?slug=' + encodeURIComponent(cur) +

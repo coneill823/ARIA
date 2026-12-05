@@ -9,12 +9,13 @@ audited, or the loop notices it has stopped making progress.
 How one project is worked
   1. ASSESS   What needs doing, what the agents/skills/models/tools on hand
               can do about it, and what they cannot.  -> ASSESSMENT.md
-  2. PLAN     A batch of tasks; each names its agent, skills, model, the
-              files it must read, what it depends on, why it exists and how
-              to tell it is done.                      -> plan.json
+  2. PLAN     A batch of tasks; each names its agent, skills, model and
+              size, the files it must read, what it depends on, why it
+              exists and how to tell it is done.       -> plan.json
   3. EXECUTE  One task at a time, dependency order. The agent sees the goal,
               the project memory, its dependencies' output and the files it
-              asked for; it answers with whole files in `file:` blocks.
+              asked for; it answers with the lines that change (`edit:`
+              blocks) and whole files only where they are new (`file:`).
   4. VERIFY   Mechanical checks first (does the code even parse?), then a
               judge against the task's own done_when. A failed attempt is
               rolled back and retried with the critique; three strikes and
@@ -41,8 +42,9 @@ Guardrails for runs that last days
 
 Everything lives in <project>/autopilot/. The loop is driven by tick(): one
 call = one step, so a crash or restart loses at most the step in flight.
-Signals from outside the loop are files (STOP, STEER, decision-<id>.json):
-the plan and the state are only ever written by whoever holds the lock.
+Signals from outside the loop are files (STOP, STEER, decision-<id>.json,
+assign-<id>.json): the plan and the state are only ever written by whoever
+holds the lock.
 """
 
 import contextlib
@@ -471,15 +473,18 @@ def _protected(rel):
         any(low == p.lower() for p in PROTECTED if not p.endswith("/"))
 
 
-_FENCE = re.compile(r"^(`{3,}|~{3,})\s*(?:[\w+-]+\s+)?file:\s*(.+?)\s*$")
+_FENCE = re.compile(
+    r"^(`{3,}|~{3,})\s*(?:[\w+-]+\s+)?(file|edit):\s*(.+?)\s*$")
 _ANY_FENCE = re.compile(r"^(`{3,}|~{3,})(.*)$")
 
 
-def parse_file_blocks(output):
-    """[(path, content, closed)] for every fenced block whose opening line
-    is ```file:relative/path. Understands longer fences (````), and nested
-    code blocks that carry an info string — so a README with ```bash
-    examples survives being wrapped in a three-backtick file block."""
+def parse_blocks(output):
+    """[(kind, path, body, closed)] for every fenced block whose opening
+    line is ```file:relative/path (a file's whole contents) or
+    ```edit:relative/path (changes to a file that exists). Understands
+    longer fences (````), and nested code blocks that carry an info
+    string — so a README with ```bash examples survives being wrapped in
+    a three-backtick file block."""
     lines = output.split("\n")
     blocks, i = [], 0
     while i < len(lines):
@@ -487,7 +492,8 @@ def parse_file_blocks(output):
         if not m:
             i += 1
             continue
-        fence, path = m.group(1), m.group(2).strip().strip("`'\"*")
+        fence, kind = m.group(1), m.group(2)
+        path = m.group(3).strip().strip("`'\"*")
         body, depth, closed = [], 0, False
         i += 1
         while i < len(lines):
@@ -505,19 +511,202 @@ def parse_file_blocks(output):
                     break
             body.append(lines[i])
             i += 1
-        blocks.append((path, "\n".join(body) + "\n", closed))
+        blocks.append((kind, path, "\n".join(body) + "\n", closed))
         i += 1
     return blocks
 
 
-def write_files(slug, blocks, emit):
-    """Write an agent's file blocks into the project. Confined to the
-    project folder; her own records, the approved requirements and the
-    pipeline documents are off limits. Returns one record per file,
-    carrying what was there before so a failed attempt can be undone."""
+# ------------------------------------------------------------ edits
+#
+# A model that changes three lines of a 400-line file by writing all 400
+# out again spends minutes on text that was already on disk — and, where
+# the file was too long to be shown whole, writes back a file with a hole
+# in it. So a change to a file that exists arrives as the lines that
+# change: SEARCH (copied from the file) and REPLACE (what takes its
+# place), the form aider made common and local coding models know.
+
+_SEARCH = re.compile(r"^<{5,9}\s*SEARCH\s*$")
+_DIVIDE = re.compile(r"^={5,9}\s*$")
+_REPLACE = re.compile(r"^>{5,9}\s*REPLACE\s*$")
+
+
+def parse_edits(body):
+    """([(search lines, replace lines)], what is wrong with the block's
+    form — "" when nothing is)."""
+    pairs, state, search, replace = [], "", [], []
+    for line in body.split("\n"):
+        mark = line.strip()
+        if not state:
+            if _SEARCH.match(mark):
+                state, search, replace = "search", [], []
+        elif state == "search":
+            if _DIVIDE.match(mark):
+                state = "replace"
+            else:
+                search.append(line)
+        elif _REPLACE.match(mark):
+            pairs.append((search, replace))
+            state = ""
+        elif mark == "=======":
+            # which of the two lines divides? Guessing would write
+            # garbage into the file.
+            return [], ("a SEARCH/REPLACE pair holds two ======= lines, so "
+                        "it cannot be told where the search ends — change "
+                        "a line like that with a whole-file block")
+        else:
+            replace.append(line)
+    if state:
+        return [], ("its last SEARCH/REPLACE pair is not finished (each "
+                    "needs <<<<<<< SEARCH, =======, >>>>>>> REPLACE)")
+    if not pairs:
+        return [], ("it holds no SEARCH/REPLACE pair — an edit block is "
+                    "<<<<<<< SEARCH, the lines to find, =======, the lines "
+                    "that replace them, >>>>>>> REPLACE")
+    return pairs, ""
+
+
+def _found(lines, want, key):
+    """Where `want` occurs in `lines`, both seen through `key`."""
+    n, w = len(want), [key(x) for x in want]
+    keyed = [key(x) for x in lines]
+    return [i for i in range(len(lines) - n + 1)
+            if keyed[i] == w[0] and keyed[i:i + n] == w]
+
+
+def _indent(line):
+    return line[:len(line) - len(line.lstrip())]
+
+
+def _reindent(replace, search, found):
+    """The replacement moved as far as the file's lines sit from the
+    SEARCH lines that found them — a model that drops or adds leading
+    space does it to both halves of its edit. None when the lines are
+    not all moved by the same amount: then there is no telling where the
+    replacement belongs, and in Python or YAML a guess changes meaning."""
+    pairs = [(s, f) for s, f in zip(search, found) if s.strip()]
+    if not pairs:
+        return replace
+    moved = {len(_indent(f)) - len(_indent(s)) for s, f in pairs}
+    if len(moved) > 1:
+        return None
+    has, wants = _indent(pairs[0][0]), _indent(pairs[0][1])
+    if len(wants) > len(has):
+        pad = wants[:len(wants) - len(has)]
+        return [pad + ln if ln.strip() else ln for ln in replace]
+    drop = len(has) - len(wants)
+    return [ln[min(drop, len(_indent(ln))):] if ln.strip() else ln
+            for ln in replace]
+
+
+def _nearest(lines, search):
+    """A pointer for the model whose SEARCH was not found: the line of the
+    file that looks most like the one it was after."""
+    first = next((ln.strip() for ln in search if ln.strip()), "")
+    if len(first) < 4:
+        return ""
+    pool = {}
+    for i, ln in enumerate(lines[:6000]):
+        pool.setdefault(ln.strip(), i)
+    hit = difflib.get_close_matches(first, list(pool), n=1, cutoff=0.6)
+    if not hit:
+        return ""
+    return (f" — the nearest is line {pool[hit[0]] + 1}: "
+            f"`{eng.clip(hit[0], 120)}`")
+
+
+def apply_edits(text, pairs):
+    """`text` with each (search, replace) applied in turn: (new text,
+    problem). A SEARCH has to be in the file in exactly one place. It is
+    looked for as written, then with spaces at line ends ignored, then
+    with indentation ignored (the replacement is moved to match), then
+    without the blank lines around it. An empty SEARCH adds its lines at
+    the end."""
+    crlf = "\r\n" in text
+    lines = text.replace("\r\n", "\n").split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    for n, (search, replace) in enumerate(pairs, 1):
+        which = f"edit {n}" if len(pairs) > 1 else "the edit"
+        if not any(ln.strip() for ln in search):
+            lines += replace
+            continue
+        bare_s, bare_r = list(search), list(replace)
+        while bare_s and not bare_s[0].strip():
+            bare_s.pop(0)
+            if bare_r and not bare_r[0].strip():
+                bare_r.pop(0)
+        while bare_s and not bare_s[-1].strip():
+            bare_s.pop()
+            if bare_r and not bare_r[-1].strip():
+                bare_r.pop()
+        hits = []
+        for want, put, key in ((search, replace, None),
+                               (search, replace, str.rstrip),
+                               (search, replace, str.strip),
+                               (bare_s, bare_r, str.strip)):
+            hits = _found(lines, want, key or (lambda x: x))
+            if hits:
+                break
+        if not hits:
+            return None, (f"{which}: its SEARCH lines are not in the file"
+                          + _nearest(lines, search)
+                          + ". Copy them exactly from the file as it is")
+        if len(hits) > 1:
+            return None, (
+                f"{which}: its SEARCH lines are in the file {len(hits)} "
+                f"times (from lines "
+                f"{', '.join(str(h + 1) for h in hits[:4])}) — copy more "
+                "of the lines around the place, so that it can only be one")
+        at = hits[0]
+        if key is str.strip:
+            put = _reindent(put, want, lines[at:at + len(want)])
+            if put is None:
+                return None, (
+                    f"{which}: its SEARCH lines are in the file (from line "
+                    f"{at + 1}) with different indentation, and not all "
+                    "moved by the same amount. Copy them exactly, leading "
+                    "spaces included")
+        lines[at:at + len(want)] = put
+    out = "\n".join(lines) + ("\n" if lines else "")
+    return (out.replace("\n", "\r\n") if crlf else out), ""
+
+
+def _changed(old, new):
+    """(lines added, lines removed) between two versions of a file."""
+    if old is None:
+        return new.count("\n"), 0
+    a, b = old.splitlines(), new.splitlines()
+    if len(a) + len(b) > 8000:
+        return max(0, len(b) - len(a)), max(0, len(a) - len(b))
+    added = removed = 0
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(
+            None, a, b, autojunk=False).get_opcodes():
+        if tag in ("replace", "delete"):
+            removed += i2 - i1
+        if tag in ("replace", "insert"):
+            added += j2 - j1
+    return added, removed
+
+
+TRIM_MARK = "[… trimmed …]"         # what eng.clip() leaves where it cut
+
+
+def write_files(slug, blocks, emit, partial=()):
+    """Put an agent's blocks into the project: a `file:` block is a file's
+    complete contents, an `edit:` block changes lines of a file that
+    exists. Confined to the project folder; her own records, the approved
+    requirements and the pipeline documents are off limits.
+
+    `partial` names the files the agent was shown only in part. Those can
+    be changed by edits alone: written out whole, the part it never saw
+    would be gone.
+
+    Returns one record per file, carrying what was there before so a
+    failed attempt can be undone. A file whose blocks could not be applied
+    is left as it was, and its record says why under "problem"."""
     proj = _proj(slug)
-    records = []
-    for rel, content, closed in blocks[:MAX_FILES_PER_TASK]:
+    files = {}                           # path -> what becomes of it
+    for kind, rel, body, closed in blocks[:MAX_FILES_PER_TASK * 6]:
         rel = rel.replace("\\", "/").strip()
         while rel.startswith("./"):
             rel = rel[2:]
@@ -532,49 +721,87 @@ def write_files(slug, blocks, emit):
             emit({"event": "error",
                   "log": f"refused to overwrite protected file: {rel}"})
             continue
-        if len(content.encode("utf-8")) > MAX_FILE_BYTES:
+        f = files.get(rel)
+        if f is None:
+            if len(files) >= MAX_FILES_PER_TASK:
+                continue
+            old = None
+            if dest.is_file():
+                try:
+                    old = dest.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    old = ""
+            elif dest.exists():
+                emit({"event": "error",
+                      "log": f"refused: {rel} is a directory"})
+                continue
+            f = files[rel] = {"dest": dest, "old": old, "text": old,
+                              "closed": True, "how": [], "problem": ""}
+        f["closed"] = f["closed"] and closed
+        f["how"].append(kind)
+        if f["problem"]:
+            continue
+        if kind == "file":
+            if f["old"] is not None and rel in partial:
+                f["problem"] = (
+                    "you were shown only part of this file (it is too long "
+                    "for the model's window), so writing it out whole "
+                    "would lose the rest. Change it with edit blocks")
+            elif f["old"] is not None and TRIM_MARK in body \
+                    and TRIM_MARK not in f["old"]:
+                f["problem"] = (
+                    f"the file block contains “{TRIM_MARK}” — the place "
+                    "where the file was cut short for you. Writing that "
+                    "back would lose what was there. Change the file with "
+                    "edit blocks")
+            else:
+                f["text"] = body
+        else:
+            pairs, wrong = parse_edits(body)
+            if wrong:
+                f["problem"] = "the edit block could not be read: " + wrong
+            elif f["text"] is None and any(
+                    ln.strip() for search, _ in pairs for ln in search):
+                f["problem"] = ("there is no such file to edit. A new file "
+                                "is written whole, in a file block")
+            else:
+                new, wrong = apply_edits(f["text"] or "", pairs)
+                if wrong:
+                    f["problem"] = wrong
+                else:
+                    f["text"] = new
+    records = []
+    for rel, f in files.items():
+        old, content = f["old"], f["text"]
+        how = "edit" if "file" not in f["how"] else "file"
+        if not f["problem"] and len(content.encode("utf-8")) > MAX_FILE_BYTES:
             emit({"event": "error",
                   "log": f"refused oversized file ({rel})"})
             continue
-        old = None
-        if dest.is_file():
-            try:
-                old = dest.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                old = ""
-        elif dest.exists():
-            emit({"event": "error",
-                  "log": f"refused: {rel} is a directory"})
-            continue
-        new_lines = content.count("\n")
-        if old == content:
+        if f["problem"] or old == content:
             records.append({"path": rel, "action": "unchanged",
-                            "lines": new_lines, "added": 0, "removed": 0,
-                            "closed": closed, "old": old})
+                            "lines": (old or "").count("\n"), "added": 0,
+                            "removed": 0, "closed": f["closed"], "old": old,
+                            "how": how, **({"problem": f["problem"]}
+                                           if f["problem"] else {})})
+            if f["problem"]:
+                emit({"event": "error",
+                      "log": f"left {rel} as it was — {f['problem']}"})
             continue
-        if old is None:
-            added, removed = new_lines, 0
-        else:
-            a, b = old.splitlines(), content.splitlines()
-            if len(a) + len(b) > 8000:
-                added, removed = max(0, len(b) - len(a)), max(0, len(a) - len(b))
-            else:
-                added = removed = 0
-                for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(
-                        None, a, b, autojunk=False).get_opcodes():
-                    if tag in ("replace", "delete"):
-                        removed += i2 - i1
-                    if tag in ("replace", "insert"):
-                        added += j2 - j1
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(content, encoding="utf-8")
+        added, removed = _changed(old, content)
+        f["dest"].parent.mkdir(parents=True, exist_ok=True)
+        f["dest"].write_text(content, encoding="utf-8")
+        new_lines = content.count("\n")
         records.append({"path": rel,
                         "action": "created" if old is None else "modified",
                         "lines": new_lines, "added": added,
-                        "removed": removed, "closed": closed, "old": old})
+                        "removed": removed, "closed": f["closed"],
+                        "old": old, "how": how})
         emit({"event": "file_written", "file": rel,
-              "log": f"wrote {rel} ({'new' if old is None else 'updated'}, "
-                     f"{new_lines} lines)"})
+              "log": f"wrote {rel} ("
+                     + ("new" if old is None else
+                        f"edited, +{added}/−{removed}" if how == "edit"
+                        else "updated") + f", {new_lines} lines)"})
     return records
 
 
@@ -604,6 +831,8 @@ def static_checks(slug, records):
     proj = _proj(slug)
     problems = []
     for r in records:
+        if r.get("problem"):
+            problems.append(f"{r['path']}: {r['problem']}")
         if not r["closed"]:
             problems.append(f"{r['path']}: the file block was never closed "
                             "— the output was cut off mid-file")
@@ -647,8 +876,12 @@ def static_checks(slug, records):
     return problems
 
 
-def _read_for_task(slug, paths, budget):
-    """Contents of the files a task needs to see, within a budget."""
+def _read_for_task(slug, paths, budget, partial=None):
+    """Contents of the files a task needs to see, within a budget. The
+    budget is shared so that small files are shown whole and the long
+    ones split what is left; earlier paths come first when it is tight.
+    `partial`, a set, is given the paths that could only be shown in
+    part."""
     proj = _proj(slug)
     wanted, seen = [], set()
     for p in paths:
@@ -657,18 +890,30 @@ def _read_for_task(slug, paths, budget):
         if p and p not in seen and proj in f.parents and f.is_file() \
                 and _is_text(f):
             seen.add(p)
-            wanted.append((p, f))
+            try:
+                wanted.append((p, f.read_text(encoding="utf-8",
+                                              errors="replace")))
+            except OSError:
+                continue
     if not wanted or budget < 300:
         return ""
-    each = max(400, budget // len(wanted))
-    out = []
-    for p, f in wanted:
-        try:
-            text = f.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        out.append(f"--- {p} ---\n{eng.clip(text, each)}")
-        if sum(len(x) for x in out) > budget:
+    share, left, room = {}, len(wanted), budget
+    for p, text in sorted(wanted, key=lambda w: len(w[1])):
+        share[p] = max(400, room // left)
+        room -= min(len(text), share[p])
+        left -= 1
+    out, used = [], 0
+    for p, text in wanted:
+        whole = len(text) <= share[p]
+        if not whole and partial is not None:
+            partial.add(p)
+        out.append(f"--- {p}"
+                   + ("" if whole else
+                      f" (too long to show whole: {text.count(chr(10))} "
+                      "lines, the middle is left out)")
+                   + f" ---\n{eng.clip(text, share[p])}")
+        used += len(out[-1])
+        if used > budget:
             break
     return "\n\n".join(out)
 
@@ -692,14 +937,24 @@ def capabilities(goal_text, cfg=None):
     goal, the models on hand, and the tools that are switched on."""
     cfg = cfg or eng.config()
     agents = [{"name": a["name"], "role": a["role"], "model": a["model"],
+               "delivers": a.get("delivers", ""), "words": a.get("words", 0),
                "library": False} for a in eng.list_agents()]
     for hit in eng.relevant_agents(goal_text, k=8):
         a = eng.get_agent(hit["name"])
         if a:
             agents.append({"name": a["name"], "role": a["role"],
-                           "model": a["model"], "library": True})
+                           "model": a["model"],
+                           "delivers": a.get("delivers", ""),
+                           "words": a.get("words", 0), "library": True})
+    # know-how about how a piece of work is written rather than what it
+    # is about (ponytail's "smallest change that fully solves the task"):
+    # no goal makes it relevant, so it is offered whatever the goal is
+    shaping = [{"name": s["name"], "description": s.get("description", "")}
+               for s in eng.skill_index()
+               if s["name"].lower() in cfg["output_skills"]]
     skills = [{"name": s["name"], "description": s.get("description", "")}
-              for s in eng.relevant_skills(goal_text, k=14)]
+              for s in eng.relevant_skills(goal_text, k=14)
+              if s["name"].lower() not in cfg["output_skills"]]
     tiers = {t: eng.resolve_tier(t, cfg).get("spec", "")
              for t in ("fast", "smart", "deep")}
     extra = [m for m in eng.installed_models(cfg)
@@ -710,7 +965,10 @@ def capabilities(goal_text, cfg=None):
             ok, why = aria_garage.available(role, cfg)
             giants.append({"role": role, "label": info["label"],
                            "ok": ok, "why": why})
-    tools = ["write and rewrite project files (whole files, verified "
+    tools = ["write project files, and change the ones that exist a few "
+             "lines at a time (every change verified before it is kept)"
+             if cfg["autopilot_edits"] else
+             "write and rewrite project files (whole files, verified "
              "before they are kept)",
              "check code for syntax errors (Python, JSON, shell, "
              "JavaScript) — parsing only"]
@@ -738,19 +996,32 @@ def capabilities(goal_text, cfg=None):
                         if cfg["github_access"] else ""))
     if eng.brain_ready(cfg):
         tools.append("notes mirrored into the owner's Obsidian vault")
-    return {"agents": agents, "skills": skills, "tiers": tiers,
+    return {"agents": agents, "skills": skills, "output_skills": shaping,
+            "tiers": tiers,
             "models": extra, "giants": giants, "use": cfg["giants_use"],
             "tools": tools, "limits": limits}
 
 
 def capabilities_text(cap, budget=3200):
-    lines = ["AGENTS (name — what it is for — default model):"]
-    lines += [f"- {a['name']} — {eng.clip(a['role'], 110)} — {a['model']}"
+    lines = ["AGENTS (name — what it is for — how its work arrives — "
+             "default model):"]
+    lines += [f"- {a['name']} — {eng.clip(a['role'], 110)} — "
+              + (eng.clip(a["delivers"], 110)
+                 + (f" (about {a['words']} words)" if a.get("words") else "")
+                 + " — " if a.get("delivers") else "")
+              + a["model"]
               + (" [library specialist]" if a["library"] else "")
               for a in cap["agents"]]
     lines.append("\nSKILLS (optional know-how a task can load):")
     lines += [f"- {s['name']} — {eng.clip(s['description'], 110)}"
               for s in cap["skills"]] or ["- (none installed)"]
+    if cap.get("output_skills"):
+        lines.append(
+            "\nSKILLS THAT SHAPE THE OUTPUT (a task that loads one writes "
+            "less and plainer; the skill is read in full first, so load "
+            "one where the piece is medium or large, not on a small task):")
+        lines += [f"- {s['name']} — {eng.clip(s['description'], 150)}"
+                  for s in cap["output_skills"]]
     lines.append("\nMODELS:")
     lines += [f"- {tier} = {spec}" + {
         "fast": "  (quick drafting, summaries, simple edits)",
@@ -832,6 +1103,7 @@ designs or code files. Respond with ONLY a JSON object:
   "detail": "exactly what to produce, naming the file paths",
   "why": "why this task matters now, and why this agent and model",
   "agent": "<name from AGENTS>", "skills": ["<name from SKILLS>"],
+  "size": "small|medium|large",
   "model": "", "phase": "<short phase name>", "est_hours": 2,
   "depends_on": ["<id of an earlier task in this list>"],
   "reads": ["<existing project file this task must see>"],
@@ -845,8 +1117,19 @@ Rules:
   dependencies are reached — one or two milestones a batch — and give
   every task the id of its milestone. "reached": the milestones whose
   outcome exists now, judging by FILES and RECENT RESULTS.
-- "agent": pick the specialist that fits the task from AGENTS.
+- "agent": the specialist from AGENTS that fits the task. Each line says
+  how that agent's work arrives: where two would do, take the one whose
+  work arrives shorter.
+- "size": how big the finished piece is — "small" (a few lines changed, or
+  a short file), "medium" (one file or document of ordinary length) or
+  "large" (a long one). It sets how much the agent may write, and writing
+  is the slowest thing this machine does: choose the smallest that holds
+  the whole task, and split what would be "large" where it can be split.
 - "skills": up to 3 names from SKILLS that genuinely help; otherwise [].
+  Where SKILLS THAT SHAPE THE OUTPUT are listed, one of them may be among
+  the three.
+- Keep your own words short: "detail" at most 60 words, "why" and
+  "done_when" one sentence each.
 - "model": "" uses the agent's default. Set "fast", "smart" or "deep" (or a
   listed backend/model, or a GIANT's role name) only when the task clearly
   needs less or more than the default — fast for simple drafting, deep or
@@ -879,14 +1162,81 @@ Detail: {detail}
 Done when: {done_when}
 {context}
 HOW TO DELIVER
+{deliver}
+Deliver the finished work now — no questions, no placeholders, nothing left
+"to do later"."""
+
+# Whole files only: the way of every version before edits, and what a
+# model that cannot keep to the edit form is switched back to.
+DELIVER_WHOLE = """\
 - To create or change a project file, output its COMPLETE new contents in a
   fenced block whose opening line is exactly ```file:relative/path.ext —
   one block per file. If the file itself contains ``` fences, open and
-  close its block with four backticks instead.
+  close its block with four backticks instead."""
+
+DELIVER_EDITS = """\
+- A NEW file: its complete contents in a fenced block whose opening line is
+  exactly ```file:relative/path.ext — one block per file.
+- A CHANGE to a file that exists: ONLY the lines that change, in a fenced
+  block whose opening line is exactly ```edit:relative/path.ext and which
+  holds one or more of:
+  <<<<<<< SEARCH
+  lines copied exactly from the file — enough of them to be in one place only
+  =======
+  the lines that take their place (none: the lines are removed)
+  >>>>>>> REPLACE
+  An empty SEARCH adds its lines at the end of the file. Never write out a
+  file that exists to change a part of it; only a file you rewrite from top
+  to bottom may be a file block.
+- If a block's contents hold ``` fences, open and close the block with four
+  backticks instead."""
+
+NOTES_SHORT = """\
+- Finish with a section headed "## Notes" of three lines at most: what you
+  changed; what you left out or did not check; any risk."""
+
+NOTES_FULL = """\
 - Finish with a section headed "## Notes": what you did, why you did it
-  that way, and what you relied on (files, sources).
-Deliver the finished work now — no questions, no placeholders, nothing left
-"to do later"."""
+  that way, and what you relied on (files, sources)."""
+
+# How big a piece of work the planner expects a task to be: how far its
+# agent's prose may run (× the agent's own `words:`), where an answer is
+# stopped that has no such measure (tokens; 0 = only the window stops it),
+# and what the agent is told.
+SIZES = {
+    "small": (0.4, 1800, "small — a few lines changed, or a short file. "
+              "If it is growing past that, you are doing more than was "
+              "asked."),
+    "medium": (1.0, 5000, "medium — one piece of ordinary length. Leave "
+               "out what the task does not ask for."),
+    "large": (2.5, 0, "large — a long piece is expected, and still nothing "
+              "the task does not ask for."),
+}
+_SIZE_WORDS = {"short": "small", "normal": "medium", "long": "large",
+               "little": "small", "tiny": "small", "big": "large",
+               "s": "small", "m": "medium", "l": "large"}
+
+
+def _size(value):
+    value = str(value or "").strip().lower()
+    value = _SIZE_WORDS.get(value, value)
+    return value if value in SIZES else "medium"
+
+
+def _task_limits(task, agent, cfg):
+    """(the words a task's prose may run to, the tokens its answer is
+    stopped at): its agent's own measure, scaled by the size the planner
+    gave the task. No limits at all with brevity off. And no stop for an
+    attempt that follows one which was stopped: the stop was a guess at
+    how long the work is, and a second wrong guess costs a third attempt."""
+    if cfg["brevity"] == "off":
+        return 0, 0
+    scale, stop, _ = SIZES[_size(task.get("size"))]
+    words = int(((agent or {}).get("words") or 0) * scale)
+    if task.get("over_limit"):
+        return words, 0
+    return words, (max(1200, words * 4) if words and stop else stop)
+
 
 VERIFY_SYSTEM = """You are the verification judge for an autonomous project
 run. Decide whether the work satisfies the task's "done when" criterion.
@@ -905,7 +1255,7 @@ required exists and is complete, answer {"met": true, "gaps": []}."""
 
 MEMORY_SYSTEM = """You keep the working memory of an autonomous project
 run. Rewrite it so a planner can pick the project up cold. Markdown, at
-most 350 words, with exactly these headings:
+most %d words, with exactly these headings:
 
 ## State of the project
 ## Decisions made
@@ -945,7 +1295,7 @@ line. Fail it if anything a user or a caller could observe may differ, if
 it does more than the listed points, or if you cannot tell."""
 
 SUMMARY_SYSTEM = """You write the opening summary of a report on an
-autonomous project run, for the project's owner. At most 170 words of plain
+autonomous project run, for the project's owner. At most %d words of plain
 prose, no headings or lists: what was accomplished, what state the project
 is in now, and anything the owner should check or worry about. Only use
 what you are given."""
@@ -1110,6 +1460,251 @@ def _with_decisions(plan, auto):
     return plan
 
 
+# ------------------------------------------------------------ the team
+#
+# Who works on a project is part of the project. The planner picks an
+# agent, a model and a size for every task — the three things that decide
+# how much gets written to do it — and the owner can change any of them
+# for a task that has not started. What each agent then wrote is counted,
+# so the choice can be judged by its result. (There used to be an Agents
+# page beside Projects. Nothing on it belonged to a project, so nothing on
+# it could be judged.)
+
+def _pending_assignments(auto):
+    """The owner's choices that are not folded into the plan yet."""
+    out = {}
+    for f in sorted(auto.glob("assign-*.json")):
+        d = _read_json(f, None)
+        if isinstance(d, dict) and d.get("task"):
+            out[str(d["task"])] = d
+    return out
+
+
+def _reassign(task, change):
+    """Put the owner's choice on a task."""
+    for key in ("agent", "size", "skills"):
+        if key in change:
+            task[key] = change[key]
+    if "skills" in change:
+        task["auto_skills"] = False
+    if "model" in change:
+        task["model"] = change["model"]
+        task.pop("escalated", None)
+        if change["model"]:
+            task["model_why"] = "your choice"
+        else:
+            task.pop("model_why", None)
+    # what the owner set stays as they set it: no giant is put in its place
+    task["assigned_by"] = sorted(set(task.get("assigned_by", []))
+                                 | (set(change) & {"agent", "model", "size",
+                                                   "skills"}))
+
+
+def _apply_assignments(slug):
+    """Fold the owner's choices into the plan. Only ever called with the
+    project lock held."""
+    auto = _auto(slug)
+    files = sorted(auto.glob("assign-*.json"))
+    if not files:
+        return 0
+    plan = _plan(slug)
+    by = {t["id"]: t for t in plan["tasks"]}
+    applied = 0
+    for f in files:
+        d = _read_json(f, None)
+        task = by.get(str((d or {}).get("task"))) if isinstance(d, dict) \
+            else None
+        if task is not None and task["status"] == "todo":
+            _reassign(task, d)
+            applied += 1
+        f.unlink(missing_ok=True)
+    if applied:
+        _save_plan(slug, plan)
+    return applied
+
+
+def _with_assignments(plan, auto):
+    """The plan as the owner should see it: their choices show at once,
+    also while she is mid-step."""
+    pending = _pending_assignments(auto)
+    for t in plan["tasks"]:
+        d = pending.get(t["id"])
+        if d and t["status"] == "todo":
+            _reassign(t, d)
+    return plan
+
+
+def assign(slug, task_id, agent=None, model=None, size=None, skills=None,
+           via="app"):
+    """The owner's own choice of who does a task, on which model, how big
+    it is and what know-how it loads — for a task that has not started.
+    None leaves a thing as it is. Like an answer on a waiting task, it is
+    a file: it shows at once and is folded into the plan before her next
+    step. Returns the task as it now stands."""
+    eng._project_dir(slug)                       # validates the slug
+    task_id = str(task_id or "").strip().lower()
+    if not re.fullmatch(r"[a-z0-9_-]{1,40}", task_id):
+        raise ValueError("that is not a task id")
+    auto = _auto(slug)
+    cfg = eng.config()
+    task = next((t for t in _plan(slug)["tasks"] if t["id"] == task_id), None)
+    if task is None:
+        raise ValueError(f"{slug} has no task with the id {task_id}")
+    if task["status"] != "todo":
+        raise ValueError(
+            f"{task_id} is {_STATUS_SAYS.get(task['status'], task['status'])}"
+            " — only a task that has not started can be given to someone "
+            "else")
+    change = {}
+    if agent is not None:
+        agent = str(agent).strip().lower()
+        if eng.get_agent(agent) is None:
+            raise ValueError(f"there is no agent called “{agent}”")
+        change["agent"] = agent
+    if model is not None:
+        model = str(model).strip()
+        if model and not _valid_model(model, cfg, eng.installed_models(cfg)):
+            raise ValueError(
+                f"“{model}” is not a model she can use here — a tier (fast, "
+                "smart, deep), a giant's role, or backend/model")
+        change["model"] = model
+    if size is not None:
+        low = str(size).strip().lower()
+        if _SIZE_WORDS.get(low, low) not in SIZES:
+            raise ValueError("a size is small, medium or large")
+        change["size"] = _size(size)
+    if skills is not None:
+        have = set(eng.list_skill_names())
+        skills = list(dict.fromkeys(
+            str(s).strip() for s in _listed(skills) if str(s).strip()))
+        missing = [s for s in skills if s not in have]
+        if missing:
+            raise ValueError("not installed: " + ", ".join(missing[:3]))
+        if len(skills) > 3:
+            raise ValueError("a task loads three skills at most — each one "
+                             "is read in full before it starts")
+        change["skills"] = skills
+    if not change:
+        raise ValueError("nothing to change")
+    before = _pending_assignments(auto).get(task_id, {})
+    _write_json(auto / f"assign-{task_id}.json",
+                {**before, **change, "task": task_id, "via": via,
+                 "at": _stamp()})
+    said = [f"to {change['agent']}" if "agent" in change else "",
+            f"on {_model_name(change['model'], cfg) if change['model'] else 'the agent’s own model'}"
+            if "model" in change else "",
+            f"as a {change['size']} task" if "size" in change else "",
+            ("with " + ", ".join(change["skills"]) if change["skills"]
+             else "with no skills") if "skills" in change else ""]
+    _activity(slug, "info", f"you gave {task_id} — {task['title']} — "
+              + ", ".join(x for x in said if x))
+    try:
+        with _locked(slug):
+            _apply_assignments(slug)
+    except Busy:
+        pass                 # she is mid-step; it is applied before the next
+    task = next(t for t in _with_assignments(_plan(slug), auto)["tasks"]
+                if t["id"] == task_id)
+    return {k: task.get(k) for k in ("id", "title", "agent", "model", "size",
+                                     "skills", "assigned_by")}
+
+
+_STATUS_SAYS = {"inprogress": "being worked on", "reviewing": "being checked",
+                "done": "done", "failed": "over (it failed)",
+                "skipped": "skipped"}
+
+
+def team(slug):
+    """Who works on a project, and what the choice of them cost: every
+    agent with tasks here — what it is for, how its work arrives, how many
+    tasks it has in each state, what it wrote and how long that took —
+    the agents that could be given work, the tasks that can still be
+    re-assigned, and where the project's writing went by kind of call."""
+    eng._project_dir(slug)
+    auto = eng._auto_dir(slug, create=False)
+    cfg = eng.config()
+    plan = _with_assignments(_with_decisions(_plan(slug), auto), auto) \
+        if (auto / "plan.json").is_file() else {"tasks": []}
+    tasks = plan["tasks"] + _archived(auto)
+    written = eng.output_report(0, project=slug)
+    wrote = {a["name"]: a for a in written["agents"]}
+
+    def card(a):
+        return {"name": a["name"], "role": a["role"],
+                "delivers": a.get("delivers", ""), "words": a.get("words", 0),
+                "model": a["model"], "library": a["library"],
+                "source": a.get("source", "")}
+
+    rows = {}
+    for t in tasks:
+        row = rows.setdefault(t["agent"], {
+            "done": 0, "todo": 0, "active": 0, "failed": 0, "skipped": 0,
+            "seconds": 0.0, "attempts": 0})
+        row[{"inprogress": "active", "reviewing": "active"}.get(
+            t["status"], t["status"])] += 1
+        row["seconds"] += t.get("seconds", 0)
+        row["attempts"] += t.get("attempts", 0)
+    on = []
+    for name, row in rows.items():
+        a = eng.get_agent(name)
+        w = wrote.get(name, {})
+        on.append({**(card(a) if a else {
+            "name": name, "role": "(this agent is no longer installed)",
+            "delivers": "", "words": 0, "model": "", "library": True,
+            "source": ""}),
+            "tasks": {k: row[k] for k in ("done", "todo", "active", "failed",
+                                          "skipped")},
+            "attempts": row["attempts"], "seconds": round(row["seconds"]),
+            "tokens": w.get("tokens", 0), "thought": w.get("thought", 0),
+            "calls": w.get("calls", 0), "cut": w.get("cut", 0),
+            "per_task": round(w.get("tokens", 0) / row["done"])
+            if row["done"] and w.get("tokens") else 0})
+    on.sort(key=lambda r: -(r["tasks"]["done"] + r["tasks"]["active"]
+                            + r["tasks"]["todo"]))
+    goal = eng._project_goal(slug, 1500)
+    bench = [card(a) for a in eng.list_agents() if a["name"] not in rows]
+    for hit in eng.relevant_agents(goal, k=8):
+        a = eng.get_agent(hit["name"])
+        if a and a["name"] not in rows \
+                and a["name"] not in {b["name"] for b in bench}:
+            bench.append(card(a))
+    tiers = {t: eng.resolve_tier(t, cfg).get("spec", "")
+             for t in ("fast", "smart", "deep")}
+    models = [{"value": "", "label": "the agent's own"}]
+    models += [{"value": t, "label": f"{t} — {spec}"}
+               for t, spec in tiers.items()]
+    if cfg["giants_use"] != "never":
+        for role, info in aria_garage.configured(cfg).items():
+            if aria_garage.available(role, cfg)[0]:
+                models.append({"value": role, "label":
+                               f"the {role} giant — {info['label']} (slow)"})
+    models += [{"value": m["spec"], "label": m["spec"]}
+               for m in eng.installed_models(cfg)
+               if m["spec"] not in tiers.values()][:12]
+    how = {"edit": 0, "file": 0}
+    for r in eng.project_changes(slug):
+        for f in r.get("files", []):
+            if f.get("action") == "modified":
+                how["edit" if f.get("how") == "edit" else "file"] += 1
+    return {
+        "slug": slug, "agents": on, "available": bench,
+        "open": [{"id": t["id"], "title": t["title"], "agent": t["agent"],
+                  "model": t.get("model", ""), "size": _size(t.get("size")),
+                  "skills": t.get("skills", []), "attempts": t["attempts"],
+                  "needs_human": bool(t.get("needs_human")),
+                  "assigned_by": t.get("assigned_by", []),
+                  "why": t.get("why", "")}
+                 for t in plan["tasks"] if t["status"] == "todo"],
+        "names": sorted({a["name"] for a in on if a["model"]}
+                        | {a["name"] for a in bench}),
+        "models": models, "sizes": list(SIZES),
+        "skills": eng.list_skill_names()[:400],
+        "written": {"total": written["total"], "kinds": written["kinds"]},
+        "changed": how, "brevity": cfg["brevity"],
+        "edits": cfg["autopilot_edits"],
+    }
+
+
 # ------------------------------------------------------------ assess
 
 def assess(slug, emit):
@@ -1131,7 +1726,7 @@ def assess(slug, emit):
     text = eng.strip_think(eng.chat_stream(
         eng.resolve_tier("smart", cfg), prompt, ASSESS_SYSTEM,
         on_token=lambda t: emit({"event": "token", "text": t}),
-        timeout=_idle_timeout(cfg, "smart")))
+        timeout=_idle_timeout(cfg, "smart"), kind="assess"))
     if len(text.strip()) < 80:
         raise ValueError("the assessment came back empty")
     (_auto(slug) / "ASSESSMENT.md").write_text(
@@ -1260,7 +1855,7 @@ def _roadmap_make(slug, state, emit, cfg, why):
             eng.resolve_tier("smart", cfg), "\n\n".join(sections),
             ROADMAP_SYSTEM,
             on_token=lambda t: emit({"event": "token", "text": t}),
-            timeout=_idle_timeout(cfg, "smart"))
+            timeout=_idle_timeout(cfg, "smart"), kind="roadmap")
         state["stats"]["calls"] += 1
         if isinstance(data, list):
             data = {"milestones": data}
@@ -1653,7 +2248,7 @@ def _plan_next(slug, state, emit, cfg, replace_unstarted=False):
     data = eng.ask_json(
         eng.resolve_tier("smart", cfg), "\n\n".join(sections), system,
         on_token=lambda t: emit({"event": "token", "text": t}),
-        timeout=_idle_timeout(cfg, "smart"))
+        timeout=_idle_timeout(cfg, "smart"), kind="plan")
     state["stats"]["calls"] += 1
     if isinstance(data, list):
         data = {"tasks": data}
@@ -1737,6 +2332,7 @@ def _plan_next(slug, state, emit, cfg, replace_unstarted=False):
             "id": tid, "title": title, "detail": detail,
             "why": str(raw.get("why") or "").strip()[:500],
             "agent": agent, "skills": skills, "auto_skills": auto_skills,
+            "size": _size(raw.get("size")),
             "model": _valid_model(str(raw.get("model") or ""), cfg, installed),
             "phase": " ".join(str(raw.get("phase") or "work").split())[:40],
             "est_hours": est,
@@ -1818,7 +2414,7 @@ def plan(slug, emit):
     """(Re)plan on request — the Plan button and `aria plan`. Takes stock
     first if that has not happened yet. Returns the plan."""
     eng._project_dir(slug)                       # validates the slug
-    with _locked(slug):
+    with _locked(slug), eng.tagged(project=slug):
         cfg = eng.config()
         state = _state(slug)
         wrapped = _emitter(slug, emit)
@@ -1862,9 +2458,13 @@ def _runnable(plan):
     return sorted(ready, key=lambda t: t["attempts"] > 0)
 
 
-def _task_prompt(slug, task, plan, cfg):
+def _task_prompt(slug, task, plan, cfg, shown=None):
+    """What the agent is given for one task. `shown`, a dict, is told
+    which files it could only see in part ("partial")."""
     auto = _auto(slug)
     rows = inventory(_proj(slug))
+    partial = shown.setdefault("partial", set()) if shown is not None \
+        else set()
     # sized to the window of the model this task runs on; the rest of
     # that window is the system prompt and the answer
     budget = int(eng.prompt_budget(cfg, _task_model(task)) * 0.55)
@@ -1880,17 +2480,20 @@ def _task_prompt(slug, task, plan, cfg):
     if task.get("feedback") and task["attempts"] > 1:
         parts.append(
             "A REVIEWER REJECTED YOUR PREVIOUS ATTEMPT (it was rolled "
-            f"back): {task['feedback']}\nFix exactly that and deliver the "
-            "complete corrected work.")
+            f"back): {task['feedback']}\nFix exactly that. Nothing of that "
+            "attempt was kept, so deliver all of the task's work again.")
     deps = [t for t in plan["tasks"] if t["id"] in task["depends_on"]]
     dep_files = []
     for d in deps[:4]:
         dep_files += d.get("files", [])
+    # a file whose change did not apply last time is read first, so that
+    # as much of it as fits is in front of the model this time
     reads = list(dict.fromkeys(
-        task.get("reads", []) + dep_files + _mentioned_files(
+        task.get("reread", []) + task.get("reads", []) + dep_files
+        + _mentioned_files(
             task["title"] + " " + task["detail"] + " " + task["done_when"],
             rows)))
-    files_text = _read_for_task(slug, reads, int(budget * 0.45))
+    files_text = _read_for_task(slug, reads, int(budget * 0.45), partial)
     if files_text:
         parts.append("PROJECT FILES YOU NEED (current contents)\n"
                      + files_text)
@@ -1912,10 +2515,17 @@ def _task_prompt(slug, task, plan, cfg):
     if steering:
         parts.append(steering.strip())
     context = eng.clip("\n\n".join(parts), budget)
+    terse = cfg["brevity"] != "off"
+    deliver = [DELIVER_EDITS if cfg["autopilot_edits"] else DELIVER_WHOLE,
+               NOTES_SHORT if terse else NOTES_FULL]
+    if terse:
+        deliver.insert(0, "- Size of this task: "
+                       + SIZES[_size(task.get("size"))][2])
     return TASK_TEMPLATE.format(
         slug=slug, goal=eng._project_goal(slug, 1400), title=task["title"],
         detail=task["detail"] or "(see title)", done_when=task["done_when"],
-        context="\n" + context + "\n" if context else "")
+        context="\n" + context + "\n" if context else "",
+        deliver="\n".join(deliver))
 
 
 def _notes(output):
@@ -2010,7 +2620,8 @@ def _verify(slug, task, output, records, problems, cfg, emit, checks=None,
                             eng.clip(body, budget + 1500), VERIFY_SYSTEM,
                             on_token=lambda t: emit({"event": "token",
                                                      "text": t}),
-                            timeout=_idle_timeout(cfg, "smart"))
+                            timeout=_idle_timeout(cfg, "smart"),
+                            kind="verify")
         if not isinstance(data, dict) or "pass" not in data:
             raise ValueError("no verdict in the judge's reply")
         verdict = data["pass"]
@@ -2051,6 +2662,9 @@ def _record(slug, state, task, records, info, verdict, output, commit="",
     auto = _auto(slug)
     files = [{k: r[k] for k in ("path", "action", "lines", "added", "removed")}
              for r in records if r["action"] != "unchanged"]
+    for r, f in zip([r for r in records if r["action"] != "unchanged"], files):
+        if r.get("how") == "edit":
+            f["how"] = "edit"           # changed lines, not a whole file
     if task["status"] == "done":
         # what each file was before this change: the Files tab shows a
         # change as "previous | modified", with or without git
@@ -2069,6 +2683,7 @@ def _record(slug, state, task, records, info, verdict, output, commit="",
         "sources": info.get("sources", []),
         "output": f"{auto.name}/task-{task['id']}.md", "commit": commit,
         "seconds": task.get("seconds", 0),
+        "tokens": task.get("tokens", 0), "size": _size(task.get("size")),
     }
     if task.get("decision"):
         row["decision"] = task["decision"]
@@ -2320,18 +2935,25 @@ def _run_task(slug, state, plan, task, cfg, emit):
                        "attempt": task["attempts"], "agent": task["agent"]}
     try:
         before = _baseline(slug, state, cfg, emit)
+        shown = {"partial": set()}
+        words, stop = _task_limits(task, agent, cfg)
         output = eng.run_agent(
-            task["agent"], _task_prompt(slug, task, plan, cfg), emit,
+            task["agent"], _task_prompt(slug, task, plan, cfg, shown), emit,
             timeout=_idle_timeout(cfg, model_spec), model=task["model"],
             skills=task["skills"],
-            web=True if task.get("research") else None, info=info)
+            web=True if task.get("research") else None, info=info,
+            words=words, budget=stop)
         state["stats"]["calls"] += 1
-        records = write_files(slug, parse_file_blocks(output), emit)
+        task["tokens"] = task.get("tokens", 0) + info.get("tokens", 0)
+        task["over_limit"] = info.get("cut_by") == "budget"
+        records = write_files(slug, parse_blocks(output), emit,
+                              shown["partial"])
         task["status"] = "reviewing"
         _save_plan(slug, plan)
         state["phase"] = "reviewing"
         _save_state(slug, state)
         problems = static_checks(slug, records)
+        task["reread"] = [r["path"] for r in records if r.get("problem")]
         if info.get("cut_off"):
             # whatever was being written when the room ran out is half a
             # file; nothing of this attempt is kept
@@ -2441,6 +3063,7 @@ def _run_task(slug, state, plan, task, cfg, emit):
             # the giant that fits the work, if the owner has one.
             if task["attempts"] == MAX_ATTEMPTS - 1 \
                     and cfg["giants_use"] != "never" \
+                    and "model" not in task.get("assigned_by", []) \
                     and not eng.task_role(model_spec, cfg):
                 role = _matching_giant(task, cfg)
                 if role:
@@ -2482,8 +3105,9 @@ def _reflect(slug, state, batch, cfg, emit):
     try:
         emit({"event": "thinking", "label": f"updating {slug}'s memory"})
         text = eng.strip_think(eng.chat_stream(
-            eng.resolve_tier("fast", cfg), prompt, MEMORY_SYSTEM,
-            timeout=_idle_timeout(cfg, "fast")))
+            eng.resolve_tier("fast", cfg), prompt,
+            MEMORY_SYSTEM % eng.brief("memory", cfg)["words"],
+            timeout=_idle_timeout(cfg, "fast"), kind="memory"))
         state["stats"]["calls"] += 1
         if len(text.strip()) < 60:
             raise ValueError("empty memory")
@@ -2516,7 +3140,7 @@ def _audit(slug, state, cfg, emit):
     emit({"event": "thinking",
           "label": f"auditing {slug} against its requirements"})
     data = eng.ask_json(eng.resolve_tier("smart", cfg), prompt, AUDIT_SYSTEM,
-                        timeout=_idle_timeout(cfg, "smart"))
+                        timeout=_idle_timeout(cfg, "smart"), kind="audit")
     state["stats"]["calls"] += 1
     if not isinstance(data, dict):
         return []
@@ -2769,7 +3393,7 @@ def _review_file(slug, state, path, cfg, emit):
     emit({"event": "thinking", "label": f"reviewing {path}"})
     data = eng.ask_json(target, prompt, REVIEW_SYSTEM,
                         on_token=lambda t: emit({"event": "token", "text": t}),
-                        timeout=_idle_timeout(cfg, spec))
+                        timeout=_idle_timeout(cfg, spec), kind="review")
     state["stats"]["calls"] += 1
     raw = data.get("findings") if isinstance(data, dict) else data
     out = []
@@ -3008,7 +3632,7 @@ def tick(slug, emit):
         return "idle"
     _STEP.emit, _STEP.slug = emit, slug
     try:
-        with _locked(slug):
+        with _locked(slug), eng.tagged(project=slug):
             return _tick(slug, emit)
     except Busy:
         return "busy"
@@ -3114,6 +3738,7 @@ def _step(slug, state, cfg, emit):
                   "reached")
         return "finalized"
     _apply_decisions(slug, state)          # the owner's answers on held tasks
+    _apply_assignments(slug)               # …and who they gave a task to
     steered = _steered(auto, state)
     if state.get("gate_wait"):
         waiting_plan = _plan(slug)
@@ -3591,8 +4216,10 @@ def _finalize(slug, emit, reason, detail=""):
             emit({"event": "thinking",
                   "label": f"writing {slug}'s final report"})
             summary = eng.strip_think(eng.chat_stream(
-                eng.resolve_tier("fast", cfg), facts, SUMMARY_SYSTEM,
-                timeout=min(600, _idle_timeout(cfg, "fast"))))
+                eng.resolve_tier("fast", cfg), facts,
+                SUMMARY_SYSTEM % eng.brief("summary", cfg)["words"],
+                timeout=min(600, _idle_timeout(cfg, "fast")),
+                kind="summary"))
     except Exception:
         summary = ""                  # the list below never depends on this
     report = build_report(slug, state, reason, detail, summary)
@@ -3668,7 +4295,7 @@ def _brief_task(t):
             "first_started", "finished", "depends_on", "attempts", "files",
             "skills", "why", "detail", "done_when", "feedback", "decision",
             "research", "hard", "escalated", "model_why", "milestone",
-            "needs_human", "refine")
+            "needs_human", "refine", "size", "tokens", "assigned_by")
     row = {k: t[k] for k in keep if k in t}
     row.setdefault("depends_on", [])
     row["took"] = t.get("seconds", 0)
@@ -3987,7 +4614,7 @@ def view(slug):
         body = f.read_text(encoding="utf-8", errors="replace")
         return body[-tail:] if tail else body
 
-    plan = _with_decisions(_plan(slug), auto) \
+    plan = _with_assignments(_with_decisions(_plan(slug), auto), auto) \
         if (auto / "plan.json").is_file() else {"tasks": []}
     road = roadmap_view(slug, plan)
     ahead = forecast(slug, plan, state, road=road)

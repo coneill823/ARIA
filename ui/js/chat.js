@@ -64,6 +64,23 @@ function projectBlock(msg) {
     (p.files || []).map(f => to(f, f, 'filelink')));
 }
 
+// The notes of the brain behind a reply — the ones she was shown with the
+// question, or the ones an answer about the map is about. Each opens on
+// the map.
+function notesBlock(msg) {
+  const notes = msg.notes || [];
+  if (!notes.length && !msg.map) return null;
+  const plain = name => name.replace(/^\d{4}-\d{2}-\d{2}(?:[ T_-]\d{2,4})?\s*/, '') || name;
+  return h('div', { class: 'sources notes' },
+    h('div', { class: 's-h' }, notes.length ? 'From your notes' : 'On the map',
+      msg.map ? h('a', { class: 'btn small', text: 'show on the map',
+        href: '/brain?n=' + encodeURIComponent(msg.map.note),
+        dataset: { view: 'brain', note: msg.map.note, to: msg.map.to || '' } }) : null),
+    notes.map(n => h('a', { class: 'filelink', href: '/brain?n=' + encodeURIComponent(n.id),
+      title: 'see this note on the map of the brain', text: '⬡ ' + plain(n.name),
+      dataset: { view: 'brain', note: n.id } })));
+}
+
 function draw(msg) {
   let node = nodes.get(msg);
   const fresh = !node;
@@ -81,6 +98,7 @@ function draw(msg) {
     clear(node.children[2],
       msg.status ? h('div', { class: 'status', text: msg.status }) : null,
       msg.pending ? null : sourcesBlock(msg),
+      msg.pending ? null : notesBlock(msg),
       msg.pending ? null : projectBlock(msg),
       msg.pending ? null : gateBlock(msg));
   } else if (msg.role === 'agent') {

@@ -12,6 +12,7 @@
 #                              complete proposal still needs, who does what
 #   aria mylist [slug]         the work that is yours   (done <slug> <id>
 #                              ticks an item, undone unticks it)
+#   aria output [days] [slug]  how much the models wrote, by kind of call
 #   aria adopt <repo|folder> "goal"   put an existing codebase under autopilot
 #   aria autopilot <slug> start|stop|status|run|steer "guidance"
 #                              autonomous project execution (run = work in
@@ -33,6 +34,8 @@
 #   aria search "query"        web search            (aria.web_access)
 #   aria fetch <url>           read a web page as text
 #   aria brain "text"          write a note into your Obsidian vault
+#   aria graph [path A B|explain X|about TOPIC|export json|canvas]
+#                              the map of that vault: notes and connections
 #   aria github status|init|publish|push <slug>     git + GitHub per project
 #   aria skills <cmd>          list|convert|prompt — universal skills pack
 #   aria crew <slug>           generate a CrewAI project for a project
@@ -206,7 +209,7 @@ DESKTOP
     exec python3 "$ARIA_ROOT/bin/aria-test" "$@"
     ;;
 
-  agent|mission|missions|projects|approve|adopt|autopilot|plan|search|fetch|brain|github|trigger|models|open|run|check|settings|update|voice|alexa|business|mylist|done|undone)
+  agent|mission|missions|projects|approve|adopt|autopilot|plan|search|fetch|brain|graph|github|trigger|models|open|run|check|settings|update|voice|alexa|business|mylist|done|undone|output)
     exec python3 "$ARIA_ROOT/bin/aria-do" "$cmd" "$@"
     ;;
 
